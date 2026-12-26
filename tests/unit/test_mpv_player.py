@@ -34,7 +34,7 @@ class TestInit:
             from linux_voice_assistant.mpv_player import MpvMediaPlayer
 
             MpvMediaPlayer(device="hw:1,0")
-            mock_cls.assert_called_once_with(device="hw:1,0")
+            mock_cls.assert_called_once_with(device="hw:1,0", name="mpv")
 
     def test_player_initialized_with_none_device(self):
         with patch("linux_voice_assistant.mpv_player.LibMpvPlayer") as mock_cls:
@@ -42,7 +42,16 @@ class TestInit:
             from linux_voice_assistant.mpv_player import MpvMediaPlayer
 
             MpvMediaPlayer(device=None)
-            mock_cls.assert_called_once_with(device=None)
+            mock_cls.assert_called_once_with(device=None, name="mpv")
+
+    def test_name_is_passed_to_player_and_logger(self):
+        with patch("linux_voice_assistant.mpv_player.LibMpvPlayer") as mock_cls:
+            mock_cls.return_value = MagicMock()
+            from linux_voice_assistant.mpv_player import MpvMediaPlayer
+
+            player = MpvMediaPlayer(device=None, name="music")
+            mock_cls.assert_called_once_with(device=None, name="music")
+            assert player._log.name == "MpvMediaPlayer[music]"
 
     def test_done_callback_starts_none(self):
         player = make_player()
@@ -239,20 +248,111 @@ class TestVolume:
         player.set_volume(75.0)
         player._mock.set_volume.assert_called_once_with(75.0)
 
-    def test_duck_delegates_to_lib_player(self):
+    def test_lower_volume_passes_the_factor_on(self, caplog):
         player = make_player()
-        player.duck(factor=0.3)
+        with caplog.at_level("DEBUG"):
+            player.lower_volume(0.3)
         player._mock.duck.assert_called_once_with(0.3)
+        assert "Lowering the volume to 0.30 for ducking" in caplog.text
 
-    def test_duck_default_factor(self):
+    def test_restore_volume_delegates_to_lib_player(self, caplog):
         player = make_player()
-        player.duck()
-        player._mock.duck.assert_called_once_with(0.5)
-
-    def test_unduck_delegates_to_lib_player(self):
-        player = make_player()
-        player.unduck()
+        with caplog.at_level("DEBUG"):
+            player.restore_volume()
         player._mock.unduck.assert_called_once()
+        assert "Restoring the volume after ducking" in caplog.text
+
+
+class TestPauseForDuck:
+    @staticmethod
+    def _player(state):
+        player = make_player()
+        player._mock.state.return_value = state
+        return player
+
+    def test_pauses_playing_music(self, caplog):
+        from linux_voice_assistant.player.state import PlayerState
+
+        player = self._player(PlayerState.PLAYING)
+        with caplog.at_level("DEBUG"):
+            player.pause_for_duck()
+
+        player._mock.pause.assert_called_once()
+        player._mock.duck.assert_not_called()
+        assert "Pausing for ducking" in caplog.text
+
+    def test_leaves_music_that_does_not_play_alone(self):
+        from linux_voice_assistant.player.state import PlayerState
+
+        for state in (PlayerState.PAUSED, PlayerState.IDLE):
+            player = self._player(state)
+            player.pause_for_duck()
+            player._mock.pause.assert_not_called()
+
+    def test_pauses_only_once(self):
+        from linux_voice_assistant.player.state import PlayerState
+
+        player = self._player(PlayerState.PLAYING)
+        player.pause_for_duck()
+        player._mock.state.return_value = PlayerState.PAUSED
+        player.pause_for_duck()
+        assert player._mock.pause.call_count == 1
+
+    def test_resume_after_duck_resumes_music_it_paused(self, caplog):
+        from linux_voice_assistant.player.state import PlayerState
+
+        player = self._player(PlayerState.PLAYING)
+        player.pause_for_duck()
+        player._mock.state.return_value = PlayerState.PAUSED
+        with caplog.at_level("DEBUG"):
+            player.resume_after_duck()
+
+        player._mock.resume.assert_called_once()
+        player._mock.unduck.assert_not_called()
+        assert "Resuming playback paused for ducking" in caplog.text
+
+    def test_resume_after_duck_keeps_music_paused_that_was_paused_before(self):
+        from linux_voice_assistant.player.state import PlayerState
+
+        player = self._player(PlayerState.PAUSED)
+        player.pause_for_duck()
+        player.resume_after_duck()
+
+        player._mock.resume.assert_not_called()
+
+    def test_pause_for_ducking_does_not_count_as_paused(self):
+        from linux_voice_assistant.player.state import PlayerState
+
+        player = self._player(PlayerState.PLAYING)
+        player.pause_for_duck()
+        player._mock.state.return_value = PlayerState.PAUSED
+
+        assert player.is_paused is False
+        assert player.is_playing is True
+
+    def test_user_pause_during_ducking_is_not_undone(self):
+        from linux_voice_assistant.player.state import PlayerState
+
+        player = self._player(PlayerState.PLAYING)
+        player.pause_for_duck()
+        player._mock.state.return_value = PlayerState.PAUSED
+        player.pause()
+
+        assert player.is_paused is True
+        player.resume_after_duck()
+        player._mock.resume.assert_not_called()
+
+    def test_stop_during_ducking_is_not_undone(self):
+        from linux_voice_assistant.player.state import PlayerState
+
+        player = self._player(PlayerState.PLAYING)
+        player.pause_for_duck()
+        player._mock.state.return_value = PlayerState.PAUSED
+        player.stop()
+        player._mock.state.return_value = PlayerState.IDLE
+        player.resume_after_duck()
+
+        player._mock.resume.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

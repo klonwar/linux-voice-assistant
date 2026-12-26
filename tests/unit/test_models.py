@@ -1,6 +1,7 @@
 """Unit tests for shared models."""
 
 import json
+import logging
 from unittest.mock import Mock, patch
 
 import pytest
@@ -123,26 +124,44 @@ class TestPreferencesFromDict:
 
 
 # ---------------------------------------------------------------------------
-# ServerState.save_preferences()
+# Preferences.save() via ServerState
 # ---------------------------------------------------------------------------
+
+
+class TestPreferencesSave:
+    def test_creates_missing_parent_directories(self, tmp_path):
+        from linux_voice_assistant.models import Preferences
+
+        path = tmp_path / "nested" / "preferences.json"
+        Preferences().save(path)
+        assert path.exists()
+
+    def test_round_trips_through_from_dict(self, tmp_path):
+        from linux_voice_assistant.models import Preferences
+
+        path = tmp_path / "preferences.json"
+        preferences = Preferences(volume=0.5, mic_volume=40)
+        preferences.save(path)
+        with open(path, encoding="utf-8") as f:
+            assert Preferences.from_dict(json.load(f)) == preferences
 
 
 class TestSavePreferences:
     def test_creates_preferences_file(self, tmp_path):
         state = make_server_state(tmp_path)
-        state.save_preferences()
+        state.preferences.save(state.preferences_path)
         assert state.preferences_path.exists()
 
     def test_saved_json_is_valid(self, tmp_path):
         state = make_server_state(tmp_path)
-        state.save_preferences()
+        state.preferences.save(state.preferences_path)
         with open(state.preferences_path) as f:
             data = json.load(f)
         assert isinstance(data, dict)
 
     def test_saved_json_contains_expected_keys(self, tmp_path):
         state = make_server_state(tmp_path)
-        state.save_preferences()
+        state.preferences.save(state.preferences_path)
         with open(state.preferences_path) as f:
             data = json.load(f)
         assert "mic_auto_gain" in data
@@ -155,7 +174,7 @@ class TestSavePreferences:
 
         prefs = Preferences(volume=0.75, mic_auto_gain=3, mic_noise_suppression=1)
         state = make_server_state(tmp_path, preferences=prefs)
-        state.save_preferences()
+        state.preferences.save(state.preferences_path)
         with open(state.preferences_path) as f:
             data = json.load(f)
         assert data["volume"] == 0.75
@@ -165,13 +184,37 @@ class TestSavePreferences:
     def test_creates_parent_directory_if_missing(self, tmp_path):
         nested_path = tmp_path / "nested" / "dir" / "preferences.json"
         state = make_server_state(tmp_path, preferences_path=nested_path)
-        state.save_preferences()
+        state.preferences.save(state.preferences_path)
         assert nested_path.exists()
 
 
 # ---------------------------------------------------------------------------
 # ServerState.persist_volume()
 # ---------------------------------------------------------------------------
+
+
+class TestPersistMicVolume:
+    def test_accepts_zero(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.persist_mic_volume(0.0)
+        assert state.mic_volume == 0
+        assert state.preferences.mic_volume == 0
+
+    def test_clamps_below_zero(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.persist_mic_volume(-5.0)
+        assert state.mic_volume == 0
+
+    def test_clamps_above_100(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.persist_mic_volume(150.0)
+        assert state.mic_volume == 100
+
+    def test_saves_to_file(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.persist_mic_volume(0.0)
+        with open(state.preferences_path) as f:
+            assert json.load(f)["mic_volume"] == 0
 
 
 class TestPersistVolume:
@@ -208,7 +251,7 @@ class TestPersistVolume:
         prefs = Preferences(volume=0.5)
         state = make_server_state(tmp_path, preferences=prefs, volume=0.5)
 
-        with patch.object(state, "save_preferences") as mock_save:
+        with patch.object(state.preferences, "save") as mock_save:
             state.persist_volume(0.5)
             mock_save.assert_not_called()
 
@@ -218,7 +261,7 @@ class TestPersistVolume:
         prefs = Preferences(volume=0.5)
         state = make_server_state(tmp_path, preferences=prefs, volume=0.5)
 
-        with patch.object(state, "save_preferences") as mock_save:
+        with patch.object(state.preferences, "save") as mock_save:
             state.persist_volume(0.8)
             mock_save.assert_called_once()
 
@@ -270,7 +313,7 @@ class TestPersistMicGain:
         state.mic_auto_gain = 3
         state.preferences.mic_auto_gain = 3
 
-        with patch.object(state, "save_preferences") as mock_save:
+        with patch.object(state.preferences, "save") as mock_save:
             state.persist_mic_gain(3.0)
             mock_save.assert_not_called()
 
@@ -279,7 +322,7 @@ class TestPersistMicGain:
         state.mic_auto_gain = 3
         state.preferences.mic_auto_gain = 3
 
-        with patch.object(state, "save_preferences") as mock_save:
+        with patch.object(state.preferences, "save") as mock_save:
             state.persist_mic_gain(10.0)
             mock_save.assert_called_once()
 
@@ -310,7 +353,7 @@ class TestPersistMicNoise:
         state.mic_noise_suppression = 2
         state.preferences.mic_noise_suppression = 2
 
-        with patch.object(state, "save_preferences") as mock_save:
+        with patch.object(state.preferences, "save") as mock_save:
             state.persist_mic_noise(2.0)
             mock_save.assert_not_called()
 
@@ -319,7 +362,7 @@ class TestPersistMicNoise:
         state.mic_noise_suppression = 2
         state.preferences.mic_noise_suppression = 2
 
-        with patch.object(state, "save_preferences") as mock_save:
+        with patch.object(state.preferences, "save") as mock_save:
             state.persist_mic_noise(4.0)
             mock_save.assert_called_once()
 
@@ -333,19 +376,89 @@ class TestInitialStopWordThreshold:
     def test_saved_sensitivity_is_restored(self):
         from linux_voice_assistant.models import initial_stop_word_threshold
 
-        assert initial_stop_word_threshold(0.9) == pytest.approx(0.9)
+        assert initial_stop_word_threshold(0.9, 0.5) == pytest.approx(0.9)
 
-    def test_falls_back_to_server_state_default_when_never_set(self):
-        from linux_voice_assistant.models import ServerState, initial_stop_word_threshold
+    def test_falls_back_to_model_cutoff_when_never_set(self, caplog):
+        from linux_voice_assistant.models import initial_stop_word_threshold
 
-        assert initial_stop_word_threshold(None) == pytest.approx(ServerState.stop_word_threshold)
+        with caplog.at_level(logging.DEBUG, logger="linux_voice_assistant.models"):
+            assert initial_stop_word_threshold(None, 0.6) == pytest.approx(0.6)
+
+        assert "No stop word sensitivity stored, using the cutoff 0.600 of the stop word model" in caplog.text
 
     def test_clamped_to_one_when_above(self):
         from linux_voice_assistant.models import initial_stop_word_threshold
 
-        assert initial_stop_word_threshold(1.5) == pytest.approx(1.0)
+        assert initial_stop_word_threshold(1.5, 0.5) == pytest.approx(1.0)
 
     def test_clamped_to_zero_when_below(self):
         from linux_voice_assistant.models import initial_stop_word_threshold
 
-        assert initial_stop_word_threshold(-0.5) == pytest.approx(0.0)
+        assert initial_stop_word_threshold(-0.5, 0.5) == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# ServerState.ducking / duck volume reduction
+# ---------------------------------------------------------------------------
+
+
+class TestDucking:
+    def test_state_has_a_switch_that_ducks_its_players(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.ducking.duck(owner="timer")
+        state.ducking.unduck(owner="timer")
+        state.music_player.lower_volume.assert_called_once_with(0.5)
+        state.music_player.restore_volume.assert_called_once_with()
+
+    def test_switch_reads_the_duck_modes_of_the_state(self, tmp_path):
+        state = make_server_state(tmp_path, music_duck_mode="pause")
+        state.ducking.duck(owner="conversation")
+        state.music_player.pause_for_duck.assert_called_once_with()
+        state.music_player.lower_volume.assert_not_called()
+
+
+class TestDuckVolumeReduction:
+    def test_default_halves_the_volume(self, tmp_path):
+        state = make_server_state(tmp_path)
+        assert state.duck_volume_reduction == 50
+        assert state.preferences.duck_volume_reduction is None  # main() stores the first value, see startup_duck_volume_reduction()
+        state.ducking.duck(owner="conversation")
+        state.music_player.lower_volume.assert_called_once_with(0.5)
+        state.alarm_player.lower_volume.assert_called_once_with(0.5)
+
+    def test_tts_player_is_never_ducked(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.ducking.duck(owner="conversation")
+        assert not state.tts_player.mock_calls
+
+    def test_value_at_startup_is_used_for_ducking(self, tmp_path):
+        state = make_server_state(tmp_path, duck_volume_reduction=80)
+        state.ducking.duck(owner="conversation")
+        assert state.music_player.lower_volume.call_args.args[0] == pytest.approx(0.2)
+
+    def test_persist_saves_and_applies_to_the_next_ducking(self, tmp_path, caplog):
+        state = make_server_state(tmp_path)
+        with caplog.at_level(logging.INFO, logger="linux_voice_assistant.models"):
+            state.persist_duck_volume_reduction(75.0)
+
+        assert state.duck_volume_reduction == 75
+        assert state.preferences.duck_volume_reduction == 75
+        with open(state.preferences_path, encoding="utf-8") as f:
+            assert json.load(f)["duck_volume_reduction"] == 75
+        assert "Saving duck_volume_reduction 75" in caplog.text
+
+        state.ducking.duck(owner="conversation")
+        assert state.music_player.lower_volume.call_args.args[0] == pytest.approx(0.25)
+
+    def test_persist_clamps(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.persist_duck_volume_reduction(150.0)
+        assert state.duck_volume_reduction == 100
+        state.persist_duck_volume_reduction(-3.0)
+        assert state.duck_volume_reduction == 0
+
+    def test_persist_of_the_same_value_does_nothing(self, tmp_path):
+        state = make_server_state(tmp_path)
+        state.preferences.duck_volume_reduction = 50
+        state.persist_duck_volume_reduction(50.0)
+        assert not state.preferences_path.exists()

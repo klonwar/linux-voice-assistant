@@ -1,40 +1,36 @@
 """Voice satellite protocol."""
 
 import asyncio
-import hashlib
 import logging
-import posixpath
-import shutil
 import threading
 import time
 from collections.abc import Iterable
 from functools import partial
 from typing import Any, Dict, List, Optional, Set, Union
-from urllib.parse import urlparse, urlunparse
-from urllib.request import urlopen
 
 # pylint: disable=no-name-in-module
 from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]
     AuthenticationRequest,
     DeviceInfoRequest,
     DeviceInfoResponse,
+    GetTimeResponse,
+    HomeassistantActionResponse,
     LightCommandRequest,
     ListEntitiesDoneResponse,
     ListEntitiesRequest,
     MediaPlayerCommandRequest,
     NumberCommandRequest,
     SelectCommandRequest,
+    SubscribeHomeassistantServicesRequest,
     SubscribeHomeAssistantStatesRequest,
     SubscribeStatesRequest,
+    SubscribeVoiceAssistantRequest,
     SwitchCommandRequest,
-    VoiceAssistantAnnounceFinished,
     VoiceAssistantAnnounceRequest,
-    VoiceAssistantAudio,
     VoiceAssistantConfigurationRequest,
     VoiceAssistantConfigurationResponse,
     VoiceAssistantEventResponse,
     VoiceAssistantExternalWakeWord,
-    VoiceAssistantRequest,
     VoiceAssistantSetConfiguration,
     VoiceAssistantTimerEventResponse,
     VoiceAssistantWakeWord,
@@ -46,45 +42,53 @@ from aioesphomeapi.model import (
     VoiceAssistantTimerEventType,
 )
 from google.protobuf import message
-from pymicro_wakeword import MicroWakeWord
-from pyopen_wakeword import OpenWakeWord
 
 from .api_server import APIServer
 from .entity import (
+    SENDSPIN_URI_PREFIX,
+    ActiveVoicePipelineSensorEntity,
     ButtonEventSensorEntity,
     ButtonLockEntity,
+    DuckVolumeReductionNumberEntity,
     LEDLightEntity,
     MediaPlayerEntity,
     MicSettingEntity,
     MuteSwitchEntity,
     StopWordSensitivityNumberEntity,
     ThinkingSoundEntity,
+    TimerRingingSwitchEntity,
+    VoicePipelineSelectEntity,
     WakeWord1SensitivityNumberEntity,
     WakeWord2SensitivityNumberEntity,
 )
-from .models import AvailableWakeWord, ServerState, WakeWordType
+from .home_assistant_time import check_clock_offset, clock_offset, request_time_periodically
+from .models import ServerState
+from .network import describe_peer
 from .peripheral_api import LVAEvent
-from .util import call_all
+from .pipeline import StandardPipeline, VoicePipeline
+from .pipeline.choice import FALLBACK_LABEL, PipelineChoice, active_pipeline_label, pipeline_choice_from_name, pipeline_options, running_pipeline
+from .pipeline.wake_word_verification import WakeWordVerificationPipeline
+from .timers import GET_TIMERS_TIMEOUT_SECONDS, TimerEvent, TimerSync
+from .wake_word.detection import stored_slot_sensitivities
+from .wake_word.download import describe_external_wake_word, download_external_wake_word, external_wake_word_id, is_supported, wake_words_to_download
+from .wake_word.names import offered_wake_words
+from .wake_word.reload import RECONNECT_DELAY_SECONDS, HandshakeAction, WakeWordListReload, handshake_action, reported_active_wake_words
+from .wake_word.wake_word import find_matching_wake_word_id, wake_word_ids_for_selections, wake_word_selections_for_ids
+from .wake_word_audio import is_wake_word_audio_requested
 
 _LOGGER = logging.getLogger(__name__)
 
-# Error code Home Assistant sends to the satellites that lost a wake word to another one
-# (homeassistant/components/assist_pipeline, DuplicateWakeUpDetectedError).
-_DUPLICATE_WAKE_UP_CODE = "duplicate_wake_up_detected"
-
 PROTO_TO_MESSAGE_TYPE = {v: k for k, v in MESSAGE_TYPE_TO_PROTO.items()}
-
-_HAS_AUDIO_DATA2 = "data2" in {f.name for f in VoiceAssistantAudio.DESCRIPTOR.fields}
 
 
 class VoiceSatelliteProtocol(APIServer):
 
     def __init__(self, state: ServerState) -> None:
-        super().__init__(state.name)
+        super().__init__(state.name, noise_psk=state.noise_psk, mac_address=state.mac_address)
 
         self.state = state
         self.state.satellite = self
-        self.state.connected = False
+        self._peer = "unknown"
 
         # Report capabilities appropriately
         if state.output_only:
@@ -95,9 +99,10 @@ class VoiceSatelliteProtocol(APIServer):
             self.supported_features = (
                 VoiceAssistantFeature.VOICE_ASSISTANT | VoiceAssistantFeature.API_AUDIO | VoiceAssistantFeature.ANNOUNCE | VoiceAssistantFeature.START_CONVERSATION | VoiceAssistantFeature.TIMERS
             )
-            # Channel 1 carries echo-reference audio; advertise SPEAKER so HA knows to use it for server-side AEC.
-            if state.audio_input_channels >= 2:
-                self.supported_features |= VoiceAssistantFeature.MULTI_CHANNEL_AUDIO  # pylint: disable=no-member
+            # data2 carries the microphone before any LVA processing (WebRTC gain / noise suppression).
+            self.supported_features |= VoiceAssistantFeature.MULTI_CHANNEL_AUDIO  # pylint: disable=no-member
+            # The audio before a wake word, sent while Home Assistant asks for it, see pipeline/wake_word_verification.py.
+            self.supported_features |= VoiceAssistantFeature.WAKE_WORD_AUDIO  # pylint: disable=no-member
 
         existing_mute_switches = [entity for entity in self.state.entities if isinstance(entity, MuteSwitchEntity)]
         existing_media_players = [entity for entity in self.state.entities if isinstance(entity, MediaPlayerEntity)]
@@ -121,7 +126,11 @@ class VoiceSatelliteProtocol(APIServer):
                 object_id="linux_voice_assistant_media_player",
                 music_player=state.music_player,
                 announce_player=state.tts_player,
+                alarm_player=state.alarm_player,
+                ducking=state.ducking,
                 initial_volume=state.volume,
+                sendspin_player=state.sendspin_player,
+                system_volume=state.system_volume,
             )
             self.state.entities.append(self.state.media_player_entity)
         elif self.state.media_player_entity not in self.state.entities:
@@ -141,6 +150,7 @@ class VoiceSatelliteProtocol(APIServer):
                 object_id="mute",
                 get_muted=lambda: self.state.muted,
                 set_muted=self._set_muted,
+                remote_unmute_enabled=state.remote_unmute_enabled,
             )
             self.state.entities.append(mute_switch)
             self.state.mute_switch_entity = mute_switch
@@ -314,7 +324,7 @@ class VoiceSatelliteProtocol(APIServer):
                 key=len(self.state.entities),
                 name="Mic Volume",
                 object_id="mic_volume",
-                min_value=1.0,
+                min_value=0.0,
                 max_value=100.0,
                 get_value=lambda: float(self.state.mic_volume),
                 set_value=lambda val: self.state.persist_mic_volume(float(val)),
@@ -327,6 +337,46 @@ class VoiceSatelliteProtocol(APIServer):
         self.state.mic_volume_entity.server = self
         self.state.mic_volume_entity.update_get_value(lambda: float(self.state.mic_volume))
         self.state.mic_volume_entity.update_set_value(lambda val: self.state.persist_mic_volume(float(val)))
+
+        # Add/update voice pipeline select
+        pipeline_select = self.state.voice_pipeline_entity
+        if pipeline_select is None:
+            pipeline_select = VoicePipelineSelectEntity(
+                server=self,
+                key=len(state.entities),
+                name="Voice pipeline",
+                object_id="voice_pipeline",
+                options=pipeline_options(),
+                get_choice=self._get_voice_pipeline_name,
+                set_choice=self._set_voice_pipeline,
+            )
+            self.state.entities.append(pipeline_select)
+            self.state.voice_pipeline_entity = pipeline_select
+        elif pipeline_select not in self.state.entities:
+            self.state.entities.append(pipeline_select)
+
+        pipeline_select.server = self
+        pipeline_select.update_get_choice(self._get_voice_pipeline_name)
+        pipeline_select.update_set_choice(self._set_voice_pipeline)
+        pipeline_select.sync_with_state()
+
+        # Add/update active voice pipeline sensor
+        active_pipeline_sensor = self.state.active_voice_pipeline_entity
+        if active_pipeline_sensor is None:
+            active_pipeline_sensor = ActiveVoicePipelineSensorEntity(
+                server=self,
+                key=len(state.entities),
+                name="Active voice pipeline",
+                object_id="active_voice_pipeline",
+                get_active=self._get_active_voice_pipeline_name,
+            )
+            self.state.entities.append(active_pipeline_sensor)
+            self.state.active_voice_pipeline_entity = active_pipeline_sensor
+        elif active_pipeline_sensor not in self.state.entities:
+            self.state.entities.append(active_pipeline_sensor)
+
+        active_pipeline_sensor.server = self
+        active_pipeline_sensor.update_get_active(self._get_active_voice_pipeline_name)
 
         # NOTE: ButtonEventSensorEntity is NOT created here unconditionally.
         # It is only materialised when a peripheral sends the register_button
@@ -344,31 +394,77 @@ class VoiceSatelliteProtocol(APIServer):
         # the button-lock switch before this satellite was constructed.
         self.register_pending_button_lock()
 
+        # Add/update the Timer ringing switch (like ESPHome Voice PE). It comes after the entities of the peripherals so their keys stay as they were.
+        timer_ringing_switch = self.state.timer_ringing_entity
+        if timer_ringing_switch is None:
+            timer_ringing_switch = TimerRingingSwitchEntity(
+                server=self,
+                key=len(state.entities),
+                name="Timer ringing",
+                object_id="timer_ringing",
+                get_ringing=lambda: self.timer_ringing,
+                set_ringing=self._set_timer_ringing,
+            )
+            self.state.entities.append(timer_ringing_switch)
+            self.state.timer_ringing_entity = timer_ringing_switch
+        elif timer_ringing_switch not in self.state.entities:
+            self.state.entities.append(timer_ringing_switch)
+
+        timer_ringing_switch.server = self
+        timer_ringing_switch.update_get_ringing(lambda: self.timer_ringing)
+        timer_ringing_switch.update_set_ringing(self._set_timer_ringing)
+        timer_ringing_switch.sync_with_state()
+
+        # Add/update duck volume reduction number
+        duck_reduction_entity = self.state.duck_volume_reduction_entity
+        if duck_reduction_entity is None:
+            duck_reduction_entity = DuckVolumeReductionNumberEntity(
+                server=self,
+                key=len(state.entities),
+                name="Duck volume reduction",
+                object_id="duck_volume_reduction",
+                get_value=lambda: self.state.duck_volume_reduction,
+                set_value=self.state.persist_duck_volume_reduction,
+            )
+            self.state.entities.append(duck_reduction_entity)
+            self.state.duck_volume_reduction_entity = duck_reduction_entity
+        elif duck_reduction_entity not in self.state.entities:
+            self.state.entities.append(duck_reduction_entity)
+
+        duck_reduction_entity.server = self
+        duck_reduction_entity.update_get_value(lambda: self.state.duck_volume_reduction)
+        duck_reduction_entity.update_set_value(self.state.persist_duck_volume_reduction)
+        duck_reduction_entity.sync_with_state()
+
         # ---- Instance variables ----
 
-        self._is_streaming_audio = False
-        self._tts_url: Optional[str] = None
-        self._tts_played = False
-        # HA gave this run to another satellite that heard the same wake word.
-        self._run_taken_by_other = False
-        # HA ended the run after speech recognition, so something else (e.g. an automation) handles the transcript.
-        self._intent_started = False
-        self._stt_text_received = False
-        self._continue_conversation = False
-        # Phrase that started the conversation. HA selects the pipeline from it, so a
-        # follow-up request without it would run the first pipeline instead of the one
-        # the user woke up. Empty after a button press or an HA announcement.
-        self._wake_word_phrase = ""
-        self._timer_finished = False
-        self._timer_ring_start: Optional[float] = None
-        self._processing = False
-        self._pipeline_active = False
+        # Flags of this connection's SubscribeVoiceAssistantRequest, None while it is not subscribed.
+        self._voice_subscription_flags: Optional[int] = None
+        # A run of Home Assistant is open on this connection (RUN_START seen, RUN_END not yet), so the pipeline is not changed.
+        self._run_open = False
+        # The conversation with Home Assistant, see pipeline/interface.py. The satellite changes it only between conversations.
+        self._standard_pipeline = StandardPipeline(state, self)
+        self._verification_pipeline = WakeWordVerificationPipeline(state, self, lambda: self.wake_word_audio_active)
+        self._pipeline: VoicePipeline = self._standard_pipeline
+        self._pipeline_lock = threading.Lock()
+        # State of the sensor "Active voice pipeline" last sent to Home Assistant
+        self._reported_active_pipeline = PipelineChoice.STANDARD.display_name
         self._external_wake_words: Dict[str, VoiceAssistantExternalWakeWord] = {}
+        # Set when LVA closes the connection itself to make Home Assistant read the wake word list again; music keeps playing then.
+        self._keep_music_on_disconnect = False
         self._disconnect_event = asyncio.Event()
+        self._time_requests: Optional[asyncio.Task] = None
 
     # ------------------------------------------------------------------
     # Peripheral API helper
     # ------------------------------------------------------------------
+
+    def emit_media_playing(self) -> None:
+        """Tell the peripherals that a Sendspin player started playing. Skipped while a conversation runs, so it does not replace its state."""
+        if self.pipeline.active:
+            _LOGGER.debug("Not sending media_player_playing for Sendspin, a conversation is running")
+            return
+        self._emit(LVAEvent.MEDIA_PLAYER_PLAYING)
 
     def _emit(
         self,
@@ -384,6 +480,53 @@ class VoiceSatelliteProtocol(APIServer):
         api = self.state.peripheral_api
         if api is not None:
             api.emit_event_sync(event, data)
+
+    @property
+    def timer_ringing(self) -> bool:
+        """True while a timer rings."""
+        return self.state.timer_alarm.ringing
+
+    @property
+    def pipeline(self) -> VoicePipeline:
+        """
+        The voice pipeline of this connection: the Second-verification pipeline while :attr:`wake_word_audio_active`, otherwise the standard pipeline.
+
+        The pipeline is changed only between conversations: while the current one is active or a run of Home Assistant is open,
+        it stays. Every caller reads this property, so the change happens at the first call after the conversation ended.
+        """
+        self._select_pipeline()
+        return self._pipeline
+
+    @pipeline.setter
+    def pipeline(self, pipeline: VoicePipeline) -> None:
+        """Replace the pipeline with another one, which is then never changed (tests)."""
+        self._pipeline = pipeline
+
+    @property
+    def wake_word_audio_active(self) -> bool:
+        """Whether the Second-verification pipeline runs: it is chosen and Home Assistant asks for wake word audio, see ``pipeline/choice.py``."""
+        return self._running_pipeline_choice() == PipelineChoice.SECOND_VERIFICATION
+
+    def reconnect_home_assistant(self, *, delay_seconds: float) -> None:
+        """
+        Closes every client connection so Home Assistant reconnects and reads the device again (entity list, wake word list).
+        :param delay_seconds: Wait before closing the connections, 0 closes them at once.
+
+        Home Assistant reconnects at once, as after any unexpected disconnect. Music keeps playing; everything else is handled as on any disconnect.
+        """
+        if delay_seconds <= 0:
+            _LOGGER.debug("Closing %d connection(s) so Home Assistant reads the device again", len(self.state.connections))
+            self._close_connections_for_reconnect()
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _LOGGER.warning("Home Assistant cannot be reconnected outside the event loop")
+            return
+
+        _LOGGER.debug("Closing %d connection(s) in %.1f s so Home Assistant reads the device again", len(self.state.connections), delay_seconds)
+        loop.call_later(delay_seconds, self._close_connections_for_reconnect)
 
     def register_pending_lights(self) -> None:
         """Materialise LightEntities for peripheral registered lights.
@@ -510,12 +653,52 @@ class VoiceSatelliteProtocol(APIServer):
         else:
             _LOGGER.debug("Thinking sound disabled")
             pass
-        self.state.save_preferences()
+        self.state.preferences.save(self.state.preferences_path)
+
+    def _set_timer_ringing(self, new_state: bool) -> None:
+        if new_state:
+            _LOGGER.debug("Timer ringing switch turned on, adding a timer that is due now")
+            self.state.timer_alarm.add_switch_timer()
+        else:
+            _LOGGER.debug("Timer ringing switch turned off, stopping the alarm")
+            self.state.timer_alarm.stop_ringing()
+
+    def _get_voice_pipeline_name(self) -> str:
+        """Name of the chosen voice pipeline, as the select shows it."""
+        return PipelineChoice(self.state.voice_pipeline).display_name
+
+    def _set_voice_pipeline(self, name: str) -> bool:
+        """
+        Store the voice pipeline chosen in Home Assistant. It runs from the next conversation on, see :attr:`pipeline`.
+        :param name: Name of the option.
+        :return: False if the name is unknown.
+        """
+        choice = pipeline_choice_from_name(name)
+        if choice is None:
+            _LOGGER.warning("Unknown voice pipeline '%s' chosen in Home Assistant, keeping %s", name, self.state.voice_pipeline)
+            return False
+        _LOGGER.debug("Voice pipeline %s chosen in Home Assistant", choice.value)
+        self.state.voice_pipeline = choice.value
+        self.state.preferences.voice_pipeline = choice.value
+        self.state.preferences.save(self.state.preferences_path)
+        self._select_pipeline()
+        return True
+
+    def _get_active_voice_pipeline_name(self) -> str:
+        """State of the sensor "Active voice pipeline": the pipeline this connection runs, or an error while Second-verification falls back."""
+        in_use = PipelineChoice.SECOND_VERIFICATION if self._pipeline is self._verification_pipeline else PipelineChoice.STANDARD
+        return active_pipeline_label(
+            self._chosen_pipeline(),
+            in_use,
+            subscription_flags_known=self._voice_subscription_flags is not None,
+            wake_word_audio_requested=is_wake_word_audio_requested(self._voice_subscription_flags),
+            output_only=self.state.output_only,
+        )
 
     def _set_button_controls_locked(self, new_state: bool) -> None:
         self.state.button_controls_locked = bool(new_state)
         self.state.preferences.button_controls_locked = 1 if self.state.button_controls_locked else 0
-        self.state.save_preferences()
+        self.state.preferences.save(self.state.preferences_path)
 
         if self.state.button_controls_locked:
             _LOGGER.debug("On-board button controls locked")
@@ -530,7 +713,7 @@ class VoiceSatelliteProtocol(APIServer):
     def _set_sensitivity_1(self, new_value: float) -> None:
         self.state.wake_word_1_threshold = float(new_value)
         self.state.preferences.wake_word_1_sensitivity = float(new_value)
-        self.state.save_preferences()
+        self.state.preferences.save(self.state.preferences_path)
         _LOGGER.debug("Wake Word 1 Sensitivity value set to: %s", new_value)
         # Sync entity state
         if self.state.sensitivity_1_number_entity is not None:
@@ -539,7 +722,7 @@ class VoiceSatelliteProtocol(APIServer):
     def _set_sensitivity_2(self, new_value: float) -> None:
         self.state.wake_word_2_threshold = float(new_value)
         self.state.preferences.wake_word_2_sensitivity = float(new_value)
-        self.state.save_preferences()
+        self.state.preferences.save(self.state.preferences_path)
         _LOGGER.debug("Wake Word 2 Sensitivity value set to: %s", new_value)
         # Sync entity state
         if self.state.sensitivity_2_number_entity is not None:
@@ -548,30 +731,22 @@ class VoiceSatelliteProtocol(APIServer):
     def _set_stop_sensitivity(self, new_value: float) -> None:
         self.state.stop_word_threshold = float(new_value)
         self.state.preferences.stop_word_sensitivity = float(new_value)
-        self.state.save_preferences()
+        self.state.preferences.save(self.state.preferences_path)
         _LOGGER.debug("Stop Word Sensitivity value set to: %s", new_value)
         # Sync entity state
         if self.state.stop_sensitivity_number_entity is not None:
             self.state.stop_sensitivity_number_entity.sync_with_state()
 
     def _set_muted(self, new_state: bool) -> None:
-        previous_muted = self.state.muted
-        _LOGGER.info(
-            "State transition requested: state.muted %s -> %s (reason=mute_switch_command, pipeline_active=%s, streaming_audio=%s, tts_playing=%s)",
-            previous_muted,
-            bool(new_state),
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.tts_player.is_playing,
-        )
         self.state.muted = bool(new_state)
+        self.state.preferences.muted = 1 if self.state.muted else 0
+        self.state.preferences.save(self.state.preferences_path)
         self._emit(LVAEvent.MUTED, {"muted": self.state.muted})
 
         if self.state.muted:
             # voice_assistant.stop behavior
             _LOGGER.debug("Muting voice assistant (voice_assistant.stop)")
-            self._set_streaming_audio(False, reason="mute")
-            self.state.tts_player.stop()
+            self.pipeline.mute()
             # Stop any ongoing voice processing
             self.state.stop_word.is_active = False  # type: ignore[attr-defined]
             self.state.tts_player.play(self.state.mute_sound)
@@ -580,112 +755,6 @@ class VoiceSatelliteProtocol(APIServer):
             _LOGGER.debug("Unmuting voice assistant (voice_assistant.start_continuous)")
             self.state.tts_player.play(self.state.unmute_sound)
             self._emit(LVAEvent.IDLE)
-        _LOGGER.info(
-            "Mute transition applied: muted=%s, pipeline_active=%s, streaming_audio=%s, tts_playing=%s",
-            self.state.muted,
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.tts_player.is_playing,
-        )
-
-    # ------------------------------------------------------------------
-    # Voice pipeline event handler
-    # ------------------------------------------------------------------
-
-    def handle_voice_event(self, event_type: VoiceAssistantEventType, data: Dict[str, str]) -> None:
-        _LOGGER.info(
-            "Voice event: type=%s, data_keys=%s, pipeline_active=%s, streaming_audio=%s, muted=%s",
-            event_type.name,
-            sorted(data),
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.muted,
-        )
-
-        if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START:
-            self._tts_url = data.get("url")
-            self._tts_played = False
-            self._run_taken_by_other = False
-            self._intent_started = False
-            self._stt_text_received = False
-            self._continue_conversation = False
-            self._set_pipeline_active(True, reason="voice_event:RUN_START")
-
-        elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_INTENT_START:
-            self._intent_started = True
-            self._emit(LVAEvent.THINKING)
-            # Play optional audible thinking sound
-            if self.state.thinking_sound_enabled:
-                processing = getattr(self.state, "processing_sound", None)
-                if processing:
-                    _LOGGER.debug("Playing processing sound: %s", processing)
-                    self.state.stop_word.is_active = True  # type: ignore[attr-defined]
-                    self._processing = True
-                    self.duck()
-                    self.state.tts_player.play(self.state.processing_sound)
-
-        elif event_type in (
-            VoiceAssistantEventType.VOICE_ASSISTANT_STT_VAD_END,
-            VoiceAssistantEventType.VOICE_ASSISTANT_STT_END,
-        ):
-            self._set_streaming_audio(False, reason=f"voice_event:{event_type.name}")
-            if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_STT_END:
-                stt_text = data.get("text", "").strip()
-                if stt_text:
-                    self._stt_text_received = True
-                    self._emit(LVAEvent.STT_TEXT, {"text": stt_text})
-                    _LOGGER.debug("STT transcript received (characters=%d)", len(stt_text))
-
-        elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_INTENT_PROGRESS:
-            if data.get("tts_start_streaming") == "1":
-                # Start streaming early
-                self.play_tts()
-
-        elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_INTENT_END:
-            if data.get("continue_conversation") == "1":
-                self._continue_conversation = True
-
-        elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_TTS_START:
-            tts_text = data.get("text", "").strip()
-            if tts_text:
-                self._emit(LVAEvent.TTS_TEXT, {"text": tts_text})
-                _LOGGER.debug("TTS response text received (characters=%d)", len(tts_text))
-
-        elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_TTS_END:
-            self._tts_url = data.get("url")
-            self.play_tts()
-
-        elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END:
-            self._set_streaming_audio(False, reason="voice_event:RUN_END")
-            if not self._tts_played:
-                self._set_pipeline_active(False, reason="voice_event:RUN_END_without_TTS")
-                # The pipeline ended sound is for the user's own run, not one another satellite answers
-                # and not one that stopped after speech recognition (the transcript is handled elsewhere).
-                stt_only_run = self._stt_text_received and not self._intent_started
-                self._tts_finished(pipeline_ended=not (self._run_taken_by_other or stt_only_run))
-            # When TTS is playing, keep _pipeline_active = True to block
-            # false wake word detections from speaker audio feedback.
-            # _tts_finished() callback will clear it when playback ends.
-
-            self._tts_played = False
-            self._run_taken_by_other = False
-            self._intent_started = False
-            self._stt_text_received = False
-
-        elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_ERROR:
-            self._emit(LVAEvent.PIPELINE_ERROR)
-            if data.get("code") == _DUPLICATE_WAKE_UP_CODE:
-                self._run_taken_by_other = True
-
-        _LOGGER.info(
-            "Voice event applied: type=%s, pipeline_active=%s, streaming_audio=%s, muted=%s, tts_played=%s, continue_conversation=%s",
-            event_type.name,
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.muted,
-            self._tts_played,
-            self._continue_conversation,
-        )
 
     # ------------------------------------------------------------------
     # Timer event handler
@@ -697,40 +766,7 @@ class VoiceSatelliteProtocol(APIServer):
         msg: VoiceAssistantTimerEventResponse,
     ) -> None:
         _LOGGER.debug("Timer event: type=%s", event_type.name)
-
-        # Build countdown data from the protobuf message fields.
-        # total_seconds: the original timer duration.
-        # seconds_left:  remaining seconds at the time of this event.
-        timer_data = {
-            "id": msg.timer_id,
-            "name": msg.name,
-            "total_seconds": msg.total_seconds,
-            "seconds_left": msg.seconds_left,
-        }
-
-        if event_type == VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_STARTED:
-            self._emit(LVAEvent.TIMER_TICKING, timer_data)
-
-        elif event_type == VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_UPDATED:
-            self._emit(LVAEvent.TIMER_UPDATED, timer_data)
-
-        elif event_type == VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_CANCELLED:
-            # Report the cancel as a zeroed update before going idle. Every
-            # shipped peripheral already reads `seconds_left` from
-            # `timer_updated`, and none of them treats zero as "ringing",
-            # that is `timer_ringing`, so the countdown clears without any
-            # peripheral having to learn a new event.
-            self._emit(LVAEvent.TIMER_UPDATED, {**timer_data, "seconds_left": 0})
-            self._emit(LVAEvent.IDLE)
-
-        elif event_type == VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED:
-            if not self._timer_finished:
-                self.state.active_wake_words.add(self.state.stop_word.id)
-                self._timer_finished = True
-                self._timer_ring_start = time.monotonic()
-                self.duck()
-                self._emit(LVAEvent.TIMER_RINGING, timer_data)
-                self._play_timer_finished()
+        self.state.timer_alarm.handle_event(TimerEvent(event_type, msg.timer_id, msg.name, msg.total_seconds, msg.seconds_left, msg.is_active))
 
     # ------------------------------------------------------------------
     # Message routing
@@ -743,28 +779,41 @@ class VoiceSatelliteProtocol(APIServer):
             for arg in msg.data:
                 data[arg.name] = arg.value
 
-            self.handle_voice_event(VoiceAssistantEventType(msg.event_type), data)
+            event_type = VoiceAssistantEventType(msg.event_type)
+            if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START:
+                self._run_open = True
+            self.pipeline.handle_voice_event(event_type, data)
+            if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END:
+                self._run_open = False
 
         elif isinstance(msg, VoiceAssistantAnnounceRequest):
-            _LOGGER.debug("Announcing: %s", msg.text)
-
-            assert self.state.media_player_entity is not None
-
-            urls = []
-            if msg.preannounce_media_id:
-                urls.append(msg.preannounce_media_id)
-            urls.append(msg.media_id)
-
-            self.state.active_wake_words.add(self.state.stop_word.id)
-            self._continue_conversation = msg.start_conversation
-            self._wake_word_phrase = ""
-
-            self.duck()
-            self._emit(LVAEvent.TTS_SPEAKING)
-            self.state.tts_player.play(urls, done_callback=self._tts_finished)
+            self.pipeline.announce(msg)
 
         elif isinstance(msg, VoiceAssistantTimerEventResponse):
             self.handle_timer_event(VoiceAssistantTimerEventType(msg.event_type), msg)
+
+        elif isinstance(msg, SubscribeVoiceAssistantRequest):
+            self._voice_subscription_flags = msg.flags if msg.subscribe else None
+            _LOGGER.debug(
+                "Home Assistant %s the voice assistant (flags %s, wake word audio %s)",
+                "subscribed to" if msg.subscribe else "unsubscribed from",
+                msg.flags,
+                "requested" if is_wake_word_audio_requested(self._voice_subscription_flags) else "not requested",
+            )
+            self._select_pipeline()
+
+        elif isinstance(msg, SubscribeHomeassistantServicesRequest):
+            # Home Assistant accepts actions from now on, so the timer list it kept while LVA was away can be read
+            self._request_timer_list()
+
+        elif isinstance(msg, HomeassistantActionResponse):
+            timers = self.state.timer_sync.handle_response(msg.call_id, msg.success, msg.error_message, msg.response_data, self.state.timer_alarm.now())
+            if timers is not None:
+                self.state.timer_alarm.merge(timers)
+
+        elif isinstance(msg, GetTimeResponse):
+            self.state.home_assistant_time_offset = clock_offset(msg.epoch_seconds, time.time())
+            check_clock_offset(self.state.home_assistant_time_offset)
 
         elif isinstance(msg, DeviceInfoRequest):
             _LOGGER.debug("Device info request")
@@ -780,6 +829,7 @@ class VoiceSatelliteProtocol(APIServer):
                 manufacturer="Open Home Foundation",
                 model="Linux Voice Assistant",
                 voice_assistant_feature_flags=self.supported_features,
+                api_encryption_supported=self.state.noise_psk is not None,
             )
         elif isinstance(msg, SubscribeStatesRequest):
             # Standard ESPHome state subscription. Replay current entity state to
@@ -796,398 +846,63 @@ class VoiceSatelliteProtocol(APIServer):
 
             # Emit peripheral event when background music starts playing.
             # Announcements (TTS) are explicitly excluded — those are covered
-            # by TTS_SPEAKING.
-            if isinstance(msg, MediaPlayerCommandRequest) and msg.has_media_url:
+            # by TTS_SPEAKING. A sendspin:// URL is reported by the Sendspin status poll once the player plays.
+            if isinstance(msg, MediaPlayerCommandRequest) and msg.has_media_url and not msg.media_url.startswith(SENDSPIN_URI_PREFIX):
                 is_announcement = msg.has_announcement and msg.announcement
                 if not is_announcement:
                     self._emit(LVAEvent.MEDIA_PLAYER_PLAYING)
 
             if isinstance(msg, ListEntitiesRequest):
+                self.state.entities_read_by_home_assistant = len(self.state.entities)
+                _LOGGER.debug("Home Assistant read the entity list (%d entities)", len(self.state.entities))
                 yield ListEntitiesDoneResponse()
 
         elif isinstance(msg, VoiceAssistantConfigurationRequest):
             _LOGGER.debug("✅ Received VoiceAssistantConfigurationRequest from Home Assistant")
             _LOGGER.debug("   -> Request contains %d external wake words", len(msg.external_wake_words))
 
-            available_wake_words = [
-                VoiceAssistantWakeWord(
-                    id=ww.id,
-                    wake_word=ww.wake_word,
-                    trained_languages=ww.trained_languages,
-                )
-                for ww in self.state.available_wake_words.values()
-            ]
-
-            # Log available internal wake words first
-            internal_ww_count = len(self.state.available_wake_words)
-            _LOGGER.debug("   -> Found %d internal available wake words", internal_ww_count)
-            for ww in available_wake_words:
-                _LOGGER.debug("      - %s: '%s' (langs: %s)", ww.id, ww.wake_word, ww.trained_languages)
-
+            self._external_wake_words = {}
             for eww in msg.external_wake_words:
-                _LOGGER.debug("   -> Processing external wake word: id=%s, word='%s', type=%s", eww.id, eww.wake_word, eww.model_type)
-
-                if eww.model_type != "micro":
-                    _LOGGER.debug("      → Skipping: not micro model type")
+                _LOGGER.debug("   -> External wake word from Home Assistant: %s", describe_external_wake_word(eww))
+                if not is_supported(eww):
+                    _LOGGER.debug("      → Not offered: model type '%s' is not supported, only microWakeWord", eww.model_type)
                     continue
 
-                _LOGGER.debug("      → Adding to available wake words")
-                available_wake_words.append(
-                    VoiceAssistantWakeWord(
-                        id=eww.id,
-                        wake_word=eww.wake_word,
-                        trained_languages=eww.trained_languages,
-                    )
-                )
+                self._external_wake_words[external_wake_word_id(eww)] = eww
 
-                self._external_wake_words[eww.id] = eww
-                _LOGGER.debug("      → Stored in external wake words cache")
+            if msg.external_wake_words:
+                _LOGGER.info("Home Assistant offers %d wake words for download, %d of them usable", len(msg.external_wake_words), len(self._external_wake_words))
 
-            active_ww_ids = [ww_id for ww_id in self.state.wake_words if ww_id in self.state.active_wake_words]
+            offered = offered_wake_words(self.state.available_wake_words, self._external_wake_words)
+            _LOGGER.debug("   -> Offering %d wake words to Home Assistant", len(offered))
+            for ww in offered:
+                _LOGGER.debug("      - %s: '%s' (langs: %s)", ww.id, ww.name, list(ww.trained_languages))
+
+            action = handshake_action(self.state.wake_word_list_reload)
+            slot_ids = wake_word_ids_for_selections(self.state.preferences.active_wake_words, self.state.available_wake_words)
+            active_ww_ids = reported_active_wake_words(slot_ids, set(self.state.wake_words) & self.state.active_wake_words, action.report_first_only)
             _LOGGER.debug("   -> Active wake word IDs: %s", active_ww_ids)
 
             yield VoiceAssistantConfigurationResponse(
-                available_wake_words=available_wake_words,
+                available_wake_words=[VoiceAssistantWakeWord(id=ww.id, wake_word=ww.name, trained_languages=list(ww.trained_languages)) for ww in offered],
                 active_wake_words=active_ww_ids,
                 max_active_wake_words=2,
             )
 
+            self._apply_handshake_action(action)
             _LOGGER.info("✅ Connected to Home Assistant - Configuration handshake completed")
             _LOGGER.debug("✅ VoiceAssistantConfigurationResponse sent successfully")
         elif isinstance(msg, VoiceAssistantSetConfiguration):
-            # Change active wake words
-            active_wake_words: Set[str] = set()
-            new_wake_words: List[Optional[str]] = [None, None]
-
-            # Get old positions before modification
-            old_positions: Dict[str, int] = {}
-            for idx, ww_id in enumerate(self.state.preferences.active_wake_words):
-                if ww_id is not None and idx < 2:
-                    old_positions[ww_id] = idx
-
-            # Process new active wake words
-            for wake_word_id in msg.active_wake_words:
-                if wake_word_id in self.state.wake_words:
-                    # Already active
-                    active_wake_words.add(wake_word_id)
-                else:
-                    model_info = self.state.available_wake_words.get(wake_word_id)
-                    if not model_info:
-                        # Check external wake words (may require download)
-                        external_wake_word = self._external_wake_words.get(wake_word_id)
-                        if not external_wake_word:
-                            continue
-
-                        model_info = self._download_external_wake_word(external_wake_word)
-                        if not model_info:
-                            continue
-
-                        self.state.available_wake_words[wake_word_id] = model_info
-
-                    _LOGGER.debug("Loading wake word: %s", model_info.wake_word_path)
-                    self.state.wake_words[wake_word_id] = model_info.load()
-
-                    _LOGGER.info("Wake word set: %s", wake_word_id)
-                    active_wake_words.add(wake_word_id)
-
-            # Keep old positions
-            remaining_ww = list(active_wake_words)
-            placed = set()
-
-            # First, place Wake Words in their old positions.
-            for ww_id in remaining_ww:
-                if ww_id in old_positions:
-                    pos = old_positions[ww_id]
-                    if pos < 2:
-                        new_wake_words[pos] = ww_id
-                        placed.add(ww_id)
-
-            # Add remaining wake words to free slots
-            free_slots = [i for i in range(2) if new_wake_words[i] is None]
-            for ww_id in remaining_ww:
-                if ww_id not in placed and free_slots:
-                    pos = free_slots.pop(0)
-                    new_wake_words[pos] = ww_id
-                    placed.add(ww_id)
-
-            # If only one wake word is left and it was at position 1, position 0 remains None
-            # Position 2 automatically stays None if not occupied
-
-            if active_wake_words:
-                # Replace the dict instead of deleting keys so the audio thread never iterates a dict that changes size.
-                self.state.wake_words = {ww_id: model for ww_id, model in self.state.wake_words.items() if ww_id in active_wake_words}
-
-            self.state.active_wake_words = active_wake_words
-            _LOGGER.debug("Active wake words: %s", active_wake_words)
-            _LOGGER.debug("Wake word positions: [0]=%s, [1]=%s", new_wake_words[0], new_wake_words[1])
-
-            self.state.preferences.active_wake_words = new_wake_words
-            self.state.save_preferences()
-            self.state.wake_words_changed = True
-
-    # ------------------------------------------------------------------
-    # Audio streaming
-    # ------------------------------------------------------------------
-
-    # handle_audio — both channels in ONE message
-    def handle_audio(self, audio_chunk: bytes, audio_chunk_2: Optional[bytes] = None) -> None:
-        if not self._is_streaming_audio or self.state.muted:
-            return
-        if _HAS_AUDIO_DATA2 and audio_chunk_2 is not None:
-            self.send_messages([VoiceAssistantAudio(data=audio_chunk, data2=audio_chunk_2)])
-        else:
-            self.send_messages([VoiceAssistantAudio(data=audio_chunk)])
-
-    # ------------------------------------------------------------------
-    # Wake word / stop
-    # ------------------------------------------------------------------
-
-    def wakeup(self, wake_word: Union[MicroWakeWord, OpenWakeWord]) -> None:
-
-        if self.state.muted:
-            _LOGGER.info("Wake-up rejected: reason=muted, wake_word=%s", getattr(wake_word, "id", "unknown"))
-            # Don't respond to wake words when muted (voice_assistant.stop behavior)
-            return
-
-        if self._pipeline_active:
-            _LOGGER.info("Wake-up rejected: reason=pipeline_active, wake_word=%s", getattr(wake_word, "id", "unknown"))
-            return
-
-        wake_word_phrase = wake_word.wake_word  # type: ignore[union-attr]
-        _LOGGER.info("Wake-up accepted: wake_word=%s", getattr(wake_word, "id", "unknown"))
-        _LOGGER.debug("Detected wake word: %s", wake_word_phrase)
-        self._wake_word_phrase = wake_word_phrase
-
-        self._timer_finished = False
-        self._timer_ring_start = None
-        _LOGGER.debug("Stopping timer finished sound")
-        self._set_pipeline_active(True, reason="wake_word_accepted")
-        self._emit(LVAEvent.WAKE_WORD_DETECTED)
-        self.duck()
-        if self.state.listen_during_wake_sound:
-            _LOGGER.debug("Starting audio streaming immediately (listen_during_wake_sound enabled)")
-            self.state.tts_player.play(self.state.wakeup_sound)
-            self._start_audio_streaming(wake_word_phrase)
-        else:
-            self.state.tts_player.play(
-                self.state.wakeup_sound,
-                done_callback=lambda: self._on_wakeup_sound_finished(wake_word_phrase),
-            )
-
-    def _start_audio_streaming(self, wake_word_phrase: str) -> None:
-        """Start streaming audio during wake sound detection."""
-        _LOGGER.info("Starting audio streaming after wake-up (phrase_length=%d)", len(wake_word_phrase))
-        self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase=wake_word_phrase)])
-        self._set_streaming_audio(True, reason="wake_word_audio_stream_started")
-        self._emit(LVAEvent.LISTENING)
-
-    def _on_wakeup_sound_finished(self, wake_word_phrase: str) -> None:
-        """Callback invoked when the wakeup chime finishes; begin STT streaming."""
-        _LOGGER.info(
-            "Wake-up sound callback entered (phrase_length=%d, muted=%s, pipeline_active=%s)",
-            len(wake_word_phrase),
-            self.state.muted,
-            self._pipeline_active,
-        )
-        self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase=wake_word_phrase)])
-        self._set_streaming_audio(True, reason="wake_up_sound_callback")
-        self._emit(LVAEvent.LISTENING)
-        _LOGGER.info("Wake-up sound callback completed (streaming_audio=%s)", self._is_streaming_audio)
-
-    def start_listening(self) -> None:
-        """
-        Manually start the voice pipeline from a button press.
-
-        Plays ``start_listening_sound`` first, then sends
-        ``VoiceAssistantRequest`` and begins streaming audio — identical flow
-        to ``wakeup()`` but without a wake-word phrase and using the dedicated
-        button-press sound instead of the wake-word chime. Also stops ringing timer.
-        """
-        if self.state.muted:
-            return
-
-        if self._pipeline_active:
-            _LOGGER.debug("Ignoring start_listening - pipeline already active")
-            return
-
-        _LOGGER.debug("Button start_listening triggered")
-        self._wake_word_phrase = ""
-        self._timer_finished = False
-        self._timer_ring_start = None
-        _LOGGER.debug("Stopping timer finished sound")
-        self._set_pipeline_active(True, reason="manual_listening_started")
-        self.duck()
-        self.state.tts_player.play(
-            self.state.start_listening_sound,
-            done_callback=self._on_start_listening_sound_finished,
-        )
-
-    def _on_start_listening_sound_finished(self) -> None:
-        """Callback invoked when the start-listening chime finishes; begin STT streaming."""
-        _LOGGER.info("Start-listening sound callback entered (muted=%s, pipeline_active=%s)", self.state.muted, self._pipeline_active)
-        self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase="")])
-        self._set_streaming_audio(True, reason="start_listening_sound_callback")
-        self._emit(LVAEvent.LISTENING)
-        _LOGGER.info("Start-listening sound callback completed (streaming_audio=%s)", self._is_streaming_audio)
-
-    def stop(self) -> None:
-        _LOGGER.info(
-            "Voice stop requested (pipeline_active=%s, streaming_audio=%s, muted=%s, timer_finished=%s)",
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.muted,
-            self._timer_finished,
-        )
-        self.state.active_wake_words.discard(self.state.stop_word.id)
-        self._set_pipeline_active(False, reason="stop_requested")
-
-        if self._timer_finished:
-            self._timer_finished = False
-            self._timer_ring_start = None
-            self.unduck()
-            self.state.tts_player.stop()
-            self._emit(LVAEvent.IDLE)
-            _LOGGER.debug("Stopping timer finished sound")
-        else:
-            # tts_player.stop() invokes the done_callback (_tts_finished),
-            # so we don't call _tts_finished() again explicitly.
-            self.state.tts_player.stop()
-            _LOGGER.debug("TTS response stopped manually")
-        _LOGGER.info(
-            "Voice stop applied (pipeline_active=%s, streaming_audio=%s, muted=%s, tts_playing=%s)",
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.muted,
-            self.state.tts_player.is_playing,
-        )
-
-    # ------------------------------------------------------------------
-    # TTS
-    # ------------------------------------------------------------------
-
-    def play_tts(self) -> None:
-        if (not self._tts_url) or self._tts_played:
-            return
-
-        self._tts_played = True
-        _LOGGER.debug("Playing TTS response: %s", self._tts_url)
-
-        self.state.active_wake_words.add(self.state.stop_word.id)
-        self._emit(LVAEvent.TTS_SPEAKING)
-        self.state.tts_player.play(self._tts_url, done_callback=self._tts_finished)
-
-    def _tts_finished(self, pipeline_ended: bool = False) -> None:
-        """
-        Clean up after playback ended or the pipeline finished, then continue the conversation or go idle.
-        :param pipeline_ended: True if the pipeline ended without a spoken reply, which plays the pipeline ended sound.
-        """
-        _LOGGER.info(
-            "TTS completion callback entered (pipeline_active=%s, streaming_audio=%s, muted=%s, continue_conversation=%s)",
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.muted,
-            self._continue_conversation,
-        )
-        self._set_pipeline_active(False, reason="tts_finished")
-        self.state.active_wake_words.discard(self.state.stop_word.id)
-        self.send_messages([VoiceAssistantAnnounceFinished()])
-        self._emit(LVAEvent.TTS_FINISHED)
-
-        if self._continue_conversation:
-            self._continue_conversation = False
-            # Keep pipeline active during the settle delay so the mic stays closed
-            # and does not capture the tail end of the TTS audio from the speaker.
-            self._set_pipeline_active(True, reason="continued_conversation_settle")
-            self._emit(LVAEvent.LISTENING)
-            _LOGGER.debug("Continuing conversation after %.2fs settle delay", self.state.continue_conversation_delay)
-
-            def _start_continued_conversation() -> None:
-                if self.state.muted:
-                    _LOGGER.debug("Skipping continued conversation: muted")
-                    self._set_pipeline_active(False, reason="continued_conversation_cancelled_muted")
-                    self.unduck()
-                    return
-                self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase=self._wake_word_phrase)])
-                self._set_streaming_audio(True, reason="continued_conversation_started")
-                _LOGGER.debug("Continued conversation started")
-
-            threading.Timer(self.state.continue_conversation_delay, _start_continued_conversation).start()
-        elif pipeline_ended and self.state.pipeline_ended_sound:
-            _LOGGER.debug("Playing pipeline ended sound")
-            # Keep the pipeline active so the sound can't trigger the wake word.
-            self._set_pipeline_active(True, reason="pipeline_ended_sound")
-            self.state.tts_player.play(self.state.pipeline_ended_sound, done_callback=self._pipeline_ended_sound_finished)
-        else:
-            self._continue_conversation = False
-            self.unduck()
-            self._emit(LVAEvent.IDLE)
-
-        _LOGGER.info(
-            "TTS completion callback applied (pipeline_active=%s, streaming_audio=%s, muted=%s, continue_conversation=%s)",
-            self._pipeline_active,
-            self._is_streaming_audio,
-            self.state.muted,
-            self._continue_conversation,
-        )
-        _LOGGER.debug("TTS response finished")
-
-    def _pipeline_ended_sound_finished(self) -> None:
-        self._set_pipeline_active(False, reason="pipeline_ended_sound_finished")
-        self.unduck()
-        self._emit(LVAEvent.IDLE)
-
-    # ------------------------------------------------------------------
-    # Ducking
-    # ------------------------------------------------------------------
-
-    def duck(self) -> None:
-        _LOGGER.debug("Ducking music")
-        self.state.music_player.duck()
-
-    def unduck(self) -> None:
-        _LOGGER.debug("Unducking music")
-        self.state.music_player.unduck()
-
-    # ------------------------------------------------------------------
-    # Timer finished loop
-    # ------------------------------------------------------------------
-
-    def _play_timer_finished(self) -> None:
-        if not self._timer_finished:
-            _LOGGER.debug("Timer finished sound stopped")
-            self.unduck()
-            self._timer_ring_start = None
-            return
-
-        # Auto-stop after timer_max_ring_seconds
-        if self._timer_ring_start is not None:
-            elapsed = time.monotonic() - self._timer_ring_start
-            if elapsed >= self.state.timer_max_ring_seconds:
-                _LOGGER.info(
-                    "Timer auto-stopped after %.0f seconds (max=%.0f)",
-                    elapsed,
-                    self.state.timer_max_ring_seconds,
-                )
-                self._timer_finished = False
-                self._timer_ring_start = None
-                self.state.active_wake_words.discard(self.state.stop_word.id)
-                self.unduck()
-                return
-
-        self.state.tts_player.play(
-            self.state.timer_finished_sound,
-            done_callback=lambda: call_all(
-                lambda: time.sleep(1.0),
-                self._play_timer_finished,
-            ),
-        )
+            self._set_active_wake_words(list(msg.active_wake_words))
 
     def connection_made(self, transport) -> None:
         super().connection_made(transport)
+        self._peer = describe_peer(transport.get_extra_info("peername"))
         # Track every live connection so asynchronous entity-state changes can be
         # broadcast to all of them (see ServerState.broadcast).
         if self not in self.state.connections:
             self.state.connections.append(self)
+        _LOGGER.debug("Client %s connected, it now starts the voice pipelines (%d connection(s) open)", self._peer, len(self.state.connections))
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -1197,16 +912,18 @@ class VoiceSatelliteProtocol(APIServer):
         super().connection_lost(exc)
 
         self._disconnect_event.set()
-        self._set_streaming_audio(False, reason="connection_lost")
-        self._tts_url = None
-        self._tts_played = False
-        self._continue_conversation = False
-        self._timer_finished = False
-        self._set_pipeline_active(False, reason="connection_lost")
+        if self._time_requests is not None:
+            self._time_requests.cancel()
+            self._time_requests = None
+        self._voice_subscription_flags = None
+        self._run_open = False
+        self._pipeline.reset()
 
         # Deregister this connection.
         if self in self.state.connections:
             self.state.connections.remove(self)
+        self.state.client_disconnected.set()
+        _LOGGER.debug("Client %s disconnected (%s), %d connection(s) left", self._peer, exc if exc is not None else "closed", len(self.state.connections))
 
         # Only tear down shared playback/state when the LAST client disconnects.
         # Otherwise a secondary client (a diagnostic tool, a second dashboard, or
@@ -1214,21 +931,32 @@ class VoiceSatelliteProtocol(APIServer):
         # that belongs to a client still connected.
         if not self.state.connections:
             # Stop any ongoing audio playback and wake/stop word processing.
-            try:
-                self.state.music_player.stop()
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Failed to stop music player during disconnect")
+            if self._keep_music_on_disconnect:
+                _LOGGER.debug("Music keeps playing: LVA closed the connection itself so Home Assistant reads the device again")
+            else:
+                try:
+                    self.state.music_player.stop()
+                except Exception:  # pylint: disable=broad-except
+                    _LOGGER.exception("Failed to stop music player during disconnect")
 
-            try:
-                self.state.tts_player.stop()
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Failed to stop TTS player during disconnect")
+            # A ringing timer keeps ringing without Home Assistant, with its sound, its ducking and the stop word.
+            self.pipeline.end_after_last_disconnect(timer_ringing=self.state.timer_alarm.ringing)
 
             self.state.stop_word.is_active = False  # type: ignore[attr-defined]
             self.state.connected = False
 
         if self.state.satellite is self:
-            self.state.satellite = None
+            # Hand the satellite slot to another live connection instead of
+            # clearing it. The audio thread only listens for the wake word
+            # while state.satellite is set, so clearing it while another
+            # client is still connected would stop the wake word until a new
+            # connection arrives.
+            successor = self.state.connections[-1] if self.state.connections else None
+            self.state.satellite = successor
+            if successor is None:
+                _LOGGER.debug("No client left to start a voice pipeline, the wake word is not listened for")
+            else:
+                _LOGGER.debug("Client %s took over the voice pipelines from %s", successor._peer, self._peer)  # pylint: disable=protected-access
 
         if self.state.mute_switch_entity is not None:
             self.state.mute_switch_entity.sync_with_state()
@@ -1242,8 +970,14 @@ class VoiceSatelliteProtocol(APIServer):
         if self.state.mic_volume_entity is not None:
             self.state.mic_volume_entity.sync_with_state()
 
+        if self.state.connections:
+            _LOGGER.debug("%d other connection(s) still open, peripherals are not told about a disconnect", len(self.state.connections))
+            return
+
         # Notify peripheral container that HA is no longer reachable
         self._emit(LVAEvent.DISCONNECTED)
+        if not self.state.connections:
+            self._emit(LVAEvent.LVA_STATUS, {"status": "disconnected"})
 
         _LOGGER.info("Disconnected from Home Assistant; waiting for reconnection")
 
@@ -1252,7 +986,7 @@ class VoiceSatelliteProtocol(APIServer):
 
         if msg_type == PROTO_TO_MESSAGE_TYPE[AuthenticationRequest]:
             self.state.connected = True
-            _LOGGER.debug("Authentication successful, connected to Home Assistant")
+            _LOGGER.debug("Authentication successful, connected to Home Assistant over %s (%d connection(s) open)", self._peer, len(self.state.connections))
 
             # Send states after connect
             states: List[message.Message] = []
@@ -1270,92 +1004,225 @@ class VoiceSatelliteProtocol(APIServer):
 
             # Notify peripherals that Home Assistant is now connected
             self._emit(LVAEvent.ZEROCONF, {"status": "connected"})
+            self._emit(LVAEvent.LVA_STATUS, {"status": "connected"})
+
+            if self._loop is not None and self._time_requests is None:
+                self._time_requests = self._loop.create_task(request_time_periodically(self.send_messages))
+
+    def _request_timer_list(self) -> None:
+        call_id = self.state.timer_sync.start_request()
+        self.send_messages([TimerSync.get_timers_request(call_id)])
+        if self._loop is not None:
+            self._loop.call_later(GET_TIMERS_TIMEOUT_SECONDS, self.state.timer_sync.give_up, call_id)
 
     # ------------------------------------------------------------------
-    # External wake word download
+    # Active wake words
     # ------------------------------------------------------------------
 
-    def _download_external_wake_word(self, external_wake_word: VoiceAssistantExternalWakeWord) -> Optional[AvailableWakeWord]:
-        eww_dir = self.state.download_dir / "external_wake_words"
-        eww_dir.mkdir(parents=True, exist_ok=True)
+    def _set_active_wake_words(self, requested_ids: List[str]) -> None:
+        """
+        Activates the wake words Home Assistant chose. Offered wake words that are not on disk yet are downloaded in a worker thread first.
+        :param requested_ids: Wake word ids from `VoiceAssistantSetConfiguration.active_wake_words`.
 
-        config_path = eww_dir / f"{external_wake_word.id}.json"
-        should_download_config = not config_path.exists()
+        A newer selection cancels a download that is still running, so only the newest selection is applied.
+        """
+        running = self.state.wake_word_download
+        if running is not None and not running.done():
+            _LOGGER.debug("Wake word download cancelled: Home Assistant sent a newer selection %s", requested_ids)
+            running.cancel()
+        self.state.wake_word_download = None
 
-        # Check if we need to download the model file
-        model_path = eww_dir / f"{external_wake_word.id}.tflite"
-        should_download_model = True
-        if model_path.exists():
-            model_size = model_path.stat().st_size
-            if model_size == external_wake_word.model_size:
-                with open(model_path, "rb") as model_file:
-                    model_hash = hashlib.file_digest(model_file, "sha256").hexdigest()
+        downloads = wake_words_to_download(requested_ids, self.state.available_wake_words, self._external_wake_words)
+        if not downloads:
+            self._activate_wake_words(requested_ids)
+            return
 
-                if model_hash == external_wake_word.model_hash:
-                    should_download_model = False
-                    _LOGGER.debug(
-                        "Model size and hash match for %s. Skipping download.",
-                        external_wake_word.id,
-                    )
+        if self._loop is None:
+            _LOGGER.warning("Wake words %s cannot be downloaded without a running connection, skipped", [eww.id for eww in downloads])
+            self._activate_wake_words(requested_ids)
+            return
 
-        if should_download_config or should_download_model:
-            # Download config
-            _LOGGER.debug("Downloading %s to %s", external_wake_word.url, config_path)
-            with urlopen(external_wake_word.url) as request:
-                if request.status != 200:
-                    _LOGGER.warning(
-                        "Failed to download: %s, status=%s",
-                        external_wake_word.url,
-                        request.status,
-                    )
-                    return None
+        _LOGGER.info("Downloading wake words %s, the active wake words change when the download has finished", [eww.id for eww in downloads])
+        self.state.wake_word_download = self._loop.create_task(self._download_and_activate_wake_words(requested_ids, downloads))
 
-                with open(config_path, "wb") as model_file:
-                    shutil.copyfileobj(request, model_file)
+    async def _download_and_activate_wake_words(self, requested_ids: List[str], downloads: List[VoiceAssistantExternalWakeWord]) -> None:
+        """
+        Downloads offered wake words in a worker thread, then activates the selection.
+        :param requested_ids: Wake word ids from `VoiceAssistantSetConfiguration.active_wake_words`.
+        :param downloads: Offered wake words of that selection that are not on disk yet.
+        """
+        directory = self.state.wake_word_root / "downloaded" / "microwakeword"
+        downloaded = False
+        for external_wake_word in downloads:
+            try:
+                model_info = await asyncio.to_thread(download_external_wake_word, external_wake_word, directory)
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Download of wake word '%s' failed", external_wake_word.id)
+                model_info = None
 
-        if should_download_model:
-            # Download model file
-            parsed_url = urlparse(external_wake_word.url)
-            parsed_url = parsed_url._replace(
-                path=posixpath.join(posixpath.dirname(parsed_url.path), model_path.name),
-            )
-            model_url = urlunparse(parsed_url)
+            if model_info is None:
+                _LOGGER.warning("Wake word '%s' could not be downloaded and stays inactive", external_wake_word.id)
+                continue
 
-            _LOGGER.debug("Downloading %s to %s", model_url, model_path)
-            with urlopen(model_url) as request:
-                if request.status != 200:
-                    _LOGGER.warning("Failed to download: %s, status=%s", model_url, request.status)
-                    return None
+            _LOGGER.info("Wake word '%s' downloaded as '%s'", external_wake_word.id, model_info.id)
+            self.state.available_wake_words[model_info.id] = model_info
+            downloaded = True
 
-                with open(model_path, "wb") as model_file:
-                    shutil.copyfileobj(request, model_file)
+        self._activate_wake_words(requested_ids)
+        if downloaded:
+            _LOGGER.info("Wake word names changed by the download, Home Assistant reconnects to read the wake word list again")
+            self.state.wake_word_list_reload = WakeWordListReload.NAMES_CHANGED
+            self.reconnect_home_assistant(delay_seconds=RECONNECT_DELAY_SECONDS)
 
-        return AvailableWakeWord(
-            id=external_wake_word.id,
-            type=WakeWordType.MICRO_WAKE_WORD,
-            wake_word=external_wake_word.wake_word,
-            trained_languages=external_wake_word.trained_languages,
-            wake_word_path=config_path,
+    def _activate_wake_words(self, requested_ids: List[str]) -> None:
+        """
+        Activates the chosen wake words that are available and keeps each in its slot.
+        :param requested_ids: Wake word ids from `VoiceAssistantSetConfiguration.active_wake_words`.
+        """
+        # Change active wake words
+        active_wake_words: Set[str] = set()
+        new_wake_words: List[Optional[str]] = [None, None]
+
+        # Get old positions before modification
+        old_positions: Dict[str, int] = {}
+        stored_wake_word_ids = wake_word_ids_for_selections(self.state.preferences.active_wake_words, self.state.available_wake_words)
+        for idx, ww_id in enumerate(stored_wake_word_ids):
+            if ww_id is not None and idx < 2:
+                old_positions[ww_id] = idx
+
+        # Process new active wake words
+        for requested_id in requested_ids:
+            wake_word_id = find_matching_wake_word_id(self.state.available_wake_words, requested_id) or requested_id
+            if wake_word_id != requested_id:
+                _LOGGER.debug("Wake word id '%s' from Home Assistant resolved to '%s'", requested_id, wake_word_id)
+
+            if wake_word_id in self.state.wake_words:
+                # Already active
+                active_wake_words.add(wake_word_id)
+            else:
+                model_info = self.state.available_wake_words.get(wake_word_id)
+                if not model_info:
+                    _LOGGER.debug("Wake word '%s' from Home Assistant is not available, skipped", wake_word_id)
+                    continue
+
+                _LOGGER.debug("Loading wake word: %s", model_info.wake_word_path)
+                self.state.wake_words[wake_word_id] = model_info.load()
+
+                _LOGGER.info("Wake word set: %s", wake_word_id)
+                active_wake_words.add(wake_word_id)
+
+        # Keep old positions
+        remaining_ww = list(active_wake_words)
+        placed = set()
+
+        # First, place Wake Words in their old positions.
+        for ww_id in remaining_ww:
+            if ww_id in old_positions:
+                pos = old_positions[ww_id]
+                if pos < 2:
+                    new_wake_words[pos] = ww_id
+                    placed.add(ww_id)
+
+        # Add remaining wake words to free slots
+        free_slots = [i for i in range(2) if new_wake_words[i] is None]
+        for ww_id in remaining_ww:
+            if ww_id not in placed and free_slots:
+                pos = free_slots.pop(0)
+                new_wake_words[pos] = ww_id
+                placed.add(ww_id)
+
+        # If only one wake word is left and it was at position 1, position 0 remains None
+        # Position 2 automatically stays None if not occupied
+
+        if active_wake_words:
+            # Replace the dict instead of deleting keys so the audio thread never iterates a dict that changes size.
+            self.state.wake_words = {ww_id: model for ww_id, model in self.state.wake_words.items() if ww_id in active_wake_words}
+
+        self.state.active_wake_words = active_wake_words
+        _LOGGER.debug("Active wake words: %s", active_wake_words)
+        _LOGGER.debug("Wake word positions: [0]=%s, [1]=%s", new_wake_words[0], new_wake_words[1])
+
+        self.state.preferences.wake_word_1_sensitivity, self.state.preferences.wake_word_2_sensitivity = stored_slot_sensitivities(
+            stored_wake_word_ids,
+            new_wake_words,
+            self.state.available_wake_words,
+            first_sensitivity=self.state.preferences.wake_word_1_sensitivity,
+            second_sensitivity=self.state.preferences.wake_word_2_sensitivity,
         )
+        self.state.preferences.active_wake_words = wake_word_selections_for_ids(new_wake_words, self.state.available_wake_words)
+        self.state.preferences.save(self.state.preferences_path)
+        self.state.wake_words_changed = True
 
-    def _set_pipeline_active(self, new_state: bool, *, reason: str) -> None:
-        previous_state = self._pipeline_active
-        self._pipeline_active = bool(new_state)
-        if previous_state != self._pipeline_active:
-            _LOGGER.info(
-                "State transition: _pipeline_active %s -> %s (reason=%s)",
-                previous_state,
-                self._pipeline_active,
-                reason,
-            )
+    # ------------------------------------------------------------------
+    # Wake word list in Home Assistant
+    # ------------------------------------------------------------------
 
-    def _set_streaming_audio(self, new_state: bool, *, reason: str) -> None:
-        previous_state = self._is_streaming_audio
-        self._is_streaming_audio = bool(new_state)
-        if previous_state != self._is_streaming_audio:
-            _LOGGER.info(
-                "State transition: _is_streaming_audio %s -> %s (reason=%s)",
-                previous_state,
-                self._is_streaming_audio,
-                reason,
+    def _apply_handshake_action(self, action: HandshakeAction) -> None:
+        """Moves on to the next step of reloading the wake word list after a configuration handshake, see wake_word/reload.py."""
+        if action.next_step != self.state.wake_word_list_reload:
+            _LOGGER.debug("Wake word list reload: %s -> %s", self.state.wake_word_list_reload.value, action.next_step.value)
+        self.state.wake_word_list_reload = action.next_step
+        preferences = self.state.preferences
+        if action.next_step == WakeWordListReload.NONE and (preferences.wake_word_names_changed or preferences.default_wake_words_pending):
+            preferences.wake_word_names_changed = False
+            preferences.default_wake_words_pending = False
+            preferences.save(self.state.preferences_path)
+
+        if action.reconnect:
+            self.reconnect_home_assistant(delay_seconds=RECONNECT_DELAY_SECONDS)
+
+    def _close_connections_for_reconnect(self) -> None:
+        """Closes every client connection and keeps the music playing."""
+        for connection in list(self.state.connections):
+            connection._keep_music_on_disconnect = True  # pylint: disable=protected-access
+            connection.close_connection()
+
+    def _select_pipeline(self) -> None:
+        """
+        Change to the pipeline that runs for the chosen one (:attr:`wake_word_audio_active`), if no conversation runs, and report
+        it to the sensor "Active voice pipeline".
+
+        Called from the event loop and the audio thread. The new pipeline is reset first, so it never uses audio or state from
+        the time it was not in use. A pipeline set by :attr:`pipeline`'s setter is never changed.
+        """
+        changed_to: Optional[VoicePipeline] = None
+        with self._pipeline_lock:
+            current = self._pipeline
+            if current in (self._standard_pipeline, self._verification_pipeline):
+                wanted: VoicePipeline = self._verification_pipeline if self.wake_word_audio_active else self._standard_pipeline
+                if wanted is not current and not current.active and not self._run_open:
+                    wanted.reset()
+                    self._pipeline = wanted
+                    changed_to = wanted
+        if changed_to is not None:
+            in_use = PipelineChoice.SECOND_VERIFICATION if changed_to is self._verification_pipeline else PipelineChoice.STANDARD
+            _LOGGER.debug("Voice pipeline changed to %s (chosen: %s)", in_use.display_name, self.state.voice_pipeline)
+        self._report_active_pipeline()
+
+    def _report_active_pipeline(self) -> None:
+        """Send the state of the sensor "Active voice pipeline" to Home Assistant when it changed; log when it changed to the fallback error."""
+        label = self._get_active_voice_pipeline_name()
+        with self._pipeline_lock:
+            if label == self._reported_active_pipeline:
+                return
+            self._reported_active_pipeline = label
+        if label == FALLBACK_LABEL:
+            _LOGGER.warning(
+                "Voice pipeline %s is chosen, but Home Assistant does not ask for wake word audio (flags %s, output only %s): the standard pipeline runs",
+                self.state.voice_pipeline,
+                self._voice_subscription_flags,
+                self.state.output_only,
             )
+        else:
+            _LOGGER.debug("Active voice pipeline: %s", label)
+        sensor = self.state.active_voice_pipeline_entity
+        if sensor is not None:
+            self.state.broadcast([sensor.state_message()])
+
+    def _chosen_pipeline(self) -> PipelineChoice:
+        """The pipeline chosen in the select "Voice pipeline"."""
+        return pipeline_choice_from_name(self.state.voice_pipeline) or PipelineChoice.STANDARD
+
+    def _running_pipeline_choice(self) -> PipelineChoice:
+        """The pipeline that runs for the chosen one on this connection, see :func:`running_pipeline`."""
+        return running_pipeline(self._chosen_pipeline(), is_wake_word_audio_requested(self._voice_subscription_flags), self.state.output_only)

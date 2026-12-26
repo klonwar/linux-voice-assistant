@@ -1,5 +1,6 @@
 # mpv_player.py
 import logging
+import threading
 from typing import Callable, List, Optional, Union
 
 from .player.libmpv import LibMpvPlayer
@@ -14,11 +15,17 @@ class MpvMediaPlayer:
     delegates all playback logic to LibMpvPlayer.
     """
 
-    def __init__(self, device: str | None = None) -> None:
-        self._log = logging.getLogger(self.__class__.__name__)
-        self._player = LibMpvPlayer(device=device)
+    def __init__(self, device: str | None = None, name: str = "mpv") -> None:
+        """
+        :param device: mpv audio device name, None for the default.
+        :param name: Name of the player in the log, for example ``music`` or ``tts``.
+        """
+        self._log = logging.getLogger(f"{self.__class__.__name__}[{name}]")
+        self._player = LibMpvPlayer(device=device, name=name)
         self._done_callback: Optional[Callable[[], None]] = None
         self._playlist: List[str] = []
+        self._duck_lock = threading.Lock()
+        self._paused_by_duck = False
 
         self._log.debug("MpvMediaPlayer initialized (device=%s)", device)
 
@@ -52,6 +59,7 @@ class MpvMediaPlayer:
             self._done_callback = None
 
         self._log.info("Playing %d URL(s): %s", len(urls), urls[0])
+        self._release_pause_by_duck()
 
         # Store playlist and callback
         self._playlist = urls
@@ -74,45 +82,37 @@ class MpvMediaPlayer:
             self._done_callback = None
 
             if callback:
-                self._log.info("Playback completion callback starting: %s", getattr(callback, "__qualname__", repr(callback)))
+                self._log.debug("Playlist finished, invoking done_callback")
                 try:
                     callback()
                 except Exception as e:
                     self._log.exception("Error in done_callback: %s", e)
-                finally:
-                    self._log.info("Playback completion callback finished: %s", getattr(callback, "__qualname__", repr(callback)))
 
     def pause(self) -> None:
         """Pause playback."""
         self._log.debug("pause() called")
+        self._release_pause_by_duck()
         self._player.pause()
 
     def resume(self) -> None:
         """Resume playback."""
         self._log.debug("resume() called")
+        self._release_pause_by_duck()
         self._player.resume()
 
     def stop(self) -> None:
         """Stop playback and invoke the done callback if present."""
-        callback = self._done_callback
-        self._log.info(
-            "Playback stop requested (state=%s, callback=%s)",
-            self._player.state().name,
-            getattr(callback, "__qualname__", None),
-        )
+        self._log.debug("stop() called")
+        self._release_pause_by_duck()
 
         self._player.stop()
 
         if self._done_callback:
-            callback = self._done_callback
-            self._log.info("Playback stop invoking completion callback: %s", getattr(callback, "__qualname__", repr(callback)))
+            self._log.debug("Invoking done_callback due to stop()")
             try:
-                callback()
+                self._done_callback()
             finally:
                 self._done_callback = None
-                self._log.info("Playback stop callback finished: %s", getattr(callback, "__qualname__", repr(callback)))
-        else:
-            self._log.info("Playback stop had no completion callback")
 
     @property
     def is_playing(self) -> bool:
@@ -122,26 +122,48 @@ class MpvMediaPlayer:
 
     @property
     def is_paused(self) -> bool:
-        """Check if the player is currently paused."""
-        return self._player.state() == PlayerState.PAUSED
+        """Check if the player is currently paused. A pause that only serves ducking does not count."""
+        return self._player.state() == PlayerState.PAUSED and not self._paused_by_duck
 
     def set_volume(self, volume: float) -> None:
         """
         Set playback volume.
         :param volume: Volume in percent (0.0-100.0).
         """
-        self._log.debug("set_volume(volume=%.2f)", volume)
         self._player.set_volume(volume)
 
-    def duck(self, factor: float = 0.5) -> None:
+    def lower_volume(self, factor: float) -> None:
         """
-        Temporarily reduce volume.
-        :param factor: Volume multiplier (0.0-1.0).
+        Lower the volume for a ducking until :meth:`restore_volume`. The set volume stays, see :meth:`set_volume`.
+        :param factor: Fraction of the volume that is left, 0.0 (silent) to 1.0 (unchanged).
         """
-        self._log.debug("duck(factor=%.2f)", factor)
+        self._log.debug("Lowering the volume to %.2f for ducking", factor)
         self._player.duck(factor)
 
-    def unduck(self) -> None:
-        """Restore volume after ducking."""
-        self._log.debug("unduck() called")
+    def restore_volume(self) -> None:
+        """Give the volume back that :meth:`lower_volume` lowered."""
+        self._log.debug("Restoring the volume after ducking")
         self._player.unduck()
+
+    def pause_for_duck(self) -> None:
+        """Pause playback for a ducking if it plays, to be resumed with :meth:`resume_after_duck`. Such a pause does not count for :attr:`is_paused`."""
+        with self._duck_lock:
+            if self._player.state() == PlayerState.PLAYING and not self._paused_by_duck:
+                self._log.debug("Pausing for ducking")
+                self._paused_by_duck = True
+                self._player.pause()
+
+    def resume_after_duck(self) -> None:
+        """Resume playback that :meth:`pause_for_duck` paused. A pause, play, resume or stop from outside in between takes the pause over, then nothing happens."""
+        with self._duck_lock:
+            if not self._paused_by_duck:
+                return
+            self._paused_by_duck = False
+            if self._player.state() == PlayerState.PAUSED:
+                self._log.debug("Resuming playback paused for ducking")
+                self._player.resume()
+
+    def _release_pause_by_duck(self) -> None:
+        """A command from outside takes over a pause that only served ducking, so the unduck does not undo it."""
+        with self._duck_lock:
+            self._paused_by_duck = False

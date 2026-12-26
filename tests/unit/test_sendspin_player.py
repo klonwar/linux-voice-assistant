@@ -1,0 +1,307 @@
+"""Tests for the Sendspin control socket client."""
+
+import logging
+import socket
+import threading
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from linux_voice_assistant.sendspin.player import SendspinPlayer, SendspinStatus, parse_status
+
+
+class FakePlayer:
+    """Unix socket server that answers like sendspin-cli and records the requests."""
+
+    def __init__(self, path: Path, state: str = "playing", volume: str = "80", muted: str = "0") -> None:
+        self.requests: list = []
+        self.state = state
+        self.volume = volume
+        self.muted = muted
+        self.refuse = False
+        self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server.bind(str(path))
+        self._server.listen(4)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            with conn:
+                request = conn.makefile().readline().strip()
+                self.requests.append(request)
+                if self.refuse:
+                    conn.sendall(b"error failed: no server\n")
+                    continue
+                reply = "ok\n"
+                if request == "status-kv":
+                    reply += f"version=1\nname=test\nstate={self.state}\ngroup_volume={self.volume}\ngroup_muted={self.muted}\n"
+                conn.sendall(reply.encode())
+
+    def commands(self) -> list:
+        return [request for request in self.requests if request != "status-kv"]
+
+    def close(self) -> None:
+        """Stop answering at once: shutdown wakes the thread blocked in accept, a plain close leaves one more connection open."""
+        try:
+            self._server.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._server.close()
+        self._thread.join(timeout=1.0)
+
+
+@pytest.fixture(name="fake")
+def fixture_fake(tmp_path):
+    player = FakePlayer(tmp_path / "control.sock")
+    yield player
+    player.close()
+
+
+def connected_player(path: Path) -> SendspinPlayer:
+    """A player whose status loop has checked the control socket once, as it does right after the start."""
+    player = SendspinPlayer(path)
+    player.status()
+    return player
+
+
+def test_parse_status_reads_state_volume_and_mute():
+    assert parse_status(["version=1", "state=playing", "group_volume=55", "group_muted=1"]) == SendspinStatus(state="playing", volume=55, muted=True)
+
+
+def test_parse_status_counts_only_playing_as_playing():
+    assert parse_status(["state=playing (speed 500/1000)"]).state == "playing"
+    assert parse_status(["state=paused"]).state == "idle"
+    assert parse_status(["state=unknown"]).state == "idle"
+    assert parse_status([]).state == "idle"
+
+
+def test_parse_status_without_group_volume():
+    status = parse_status(["state=playing", "group_volume=", "group_muted="])
+    assert status.volume is None
+    assert status.muted is False
+
+
+def test_status_is_read_from_the_socket(tmp_path, fake):
+    fake.muted = "1"
+    assert SendspinPlayer(tmp_path / "control.sock").status() == SendspinStatus(state="playing", volume=80, muted=True)
+
+
+def test_commands_are_sent(tmp_path, fake):
+    player = connected_player(tmp_path / "control.sock")
+    player.play()
+    player.pause_playback()
+    player.stop()
+    player.set_volume(130)
+    player.set_muted(True)
+    player.set_muted(False)
+
+    assert fake.commands() == ["play", "pause", "stop", "vol 100", "mute on", "mute off"]
+
+
+def test_refused_command_counts_as_no_status(tmp_path, fake):
+    fake.refuse = True
+    assert SendspinPlayer(tmp_path / "control.sock").status() is None
+
+
+def test_duck_persistence_restores_volume_left_ducked(tmp_path, fake):
+    fake.volume = "40"
+    saved = MagicMock()
+    player = connected_player(tmp_path / "control.sock")
+    player.set_duck_persistence(saved, (80, 40))
+    player._recover_duck()  # pylint: disable=protected-access
+
+    assert fake.commands() == ["vol 80"]
+    saved.assert_called_once_with(None, None)
+
+
+def test_duck_persistence_leaves_volume_alone_that_was_changed(tmp_path, fake, caplog):
+    fake.volume = "65"
+    saved = MagicMock()
+    player = connected_player(tmp_path / "control.sock")
+    player.set_duck_persistence(saved, (80, 40))
+    with caplog.at_level(logging.DEBUG, logger="linux_voice_assistant.sendspin.player"):
+        player._recover_duck()  # pylint: disable=protected-access
+
+    assert fake.commands() == []
+    saved.assert_called_once_with(None, None)
+    assert "Not restoring the Sendspin group volume: it is 65, an earlier run ducked it from 80 to 40" in caplog.text
+
+
+def test_reachable_again_is_logged(tmp_path, caplog):
+    player = SendspinPlayer(tmp_path / "control.sock")
+    player.status()
+    fake = FakePlayer(tmp_path / "control.sock")
+    try:
+        with caplog.at_level(logging.INFO, logger="linux_voice_assistant.sendspin.player"):
+            player.status()
+    finally:
+        fake.close()
+
+    assert f"Sendspin control socket {tmp_path / 'control.sock'} is reachable" in caplog.text
+
+
+def test_poll_interval_slows_down_while_unreachable(tmp_path, monkeypatch):
+    player = SendspinPlayer(tmp_path / "missing.sock")
+    assert player._poll_interval() == 1.0  # pylint: disable=protected-access
+
+    now = 1000.0
+    monkeypatch.setattr("linux_voice_assistant.sendspin.player.time.monotonic", lambda: now)
+    player.status()
+    for elapsed, interval in ((10, 1.0), (30, 5.0), (120, 30.0), (600, 60.0)):
+        now = 1000.0 + elapsed
+        assert player._poll_interval() == interval  # pylint: disable=protected-access
+
+
+def reconnect(path: Path, state: str = "playing", volume: str = "80") -> FakePlayer:
+    """Start a new fake player on the socket path of one that was closed."""
+    path.unlink(missing_ok=True)
+    return FakePlayer(path, state=state, volume=volume)
+
+
+def test_commands_are_not_tried_before_the_first_check(tmp_path, fake, caplog):
+    player = SendspinPlayer(tmp_path / "control.sock")
+    with caplog.at_level(logging.ERROR, logger="linux_voice_assistant.sendspin.player"):
+        player.play()
+        player.set_volume(50)
+        player.set_muted(True)
+
+    assert not fake.requests
+    assert f"Sendspin command 'play' not sent: the control socket {tmp_path / 'control.sock'} is not connected" in caplog.text
+    assert "Sendspin command 'vol 50' not sent" in caplog.text
+    assert "Sendspin command 'mute on' not sent" in caplog.text
+
+
+def test_commands_are_not_tried_after_the_loop_lost_the_socket(tmp_path, fake, caplog):
+    player = connected_player(tmp_path / "control.sock")
+    fake.close()
+    assert player.status() is None
+    assert not player.is_connected
+
+    with caplog.at_level(logging.ERROR, logger="linux_voice_assistant.sendspin.player"):
+        player.stop()
+
+    assert "Sendspin command 'stop' not sent" in caplog.text
+    assert not any(record.levelno == logging.WARNING for record in caplog.records)
+
+
+def test_failed_command_does_not_change_the_connection_state(tmp_path, fake, caplog):
+    player = connected_player(tmp_path / "control.sock")
+    fake.close()
+    with caplog.at_level(logging.WARNING, logger="linux_voice_assistant.sendspin.player"):
+        player.play()
+
+    assert player.is_connected
+    assert "Sendspin request 'play' failed: the control socket" in caplog.text
+    assert not any(record.levelno == logging.CRITICAL for record in caplog.records)
+
+
+def test_status_sets_the_connection_state(tmp_path):
+    path = tmp_path / "control.sock"
+    player = SendspinPlayer(path)
+    assert not player.is_connected
+    player.status()
+    assert not player.is_connected
+
+    fake = FakePlayer(path)
+    try:
+        player.status()
+        assert player.is_connected
+    finally:
+        fake.close()
+
+
+@pytest.mark.usefixtures("fake")
+def test_polling_checks_the_socket_at_once(tmp_path):
+    reported = threading.Event()
+    player = SendspinPlayer(tmp_path / "control.sock")
+    player.start_polling(lambda status: reported.set() if status is not None else None, MagicMock())
+
+    assert reported.wait(0.5)
+    assert player.is_connected
+
+
+def test_unreachable_socket_is_logged_once(tmp_path, caplog):
+    player = SendspinPlayer(tmp_path / "missing.sock")
+    with caplog.at_level(logging.DEBUG, logger="linux_voice_assistant.sendspin.player"):
+        player.stop_for_duck()
+        player.start_after_duck()
+        assert player.status() is None
+        assert player.status() is None
+
+    critical = [record for record in caplog.records if record.levelno == logging.CRITICAL]
+    assert len(critical) == 1
+    assert "is not reachable" in critical[0].getMessage()
+
+
+def test_lower_group_volume_lowers_by_the_factor_and_restores(tmp_path, fake, caplog):
+    saved = MagicMock()
+    player = connected_player(tmp_path / "control.sock")
+    player.set_duck_persistence(saved, (None, None))
+    with caplog.at_level(logging.DEBUG, logger="linux_voice_assistant.sendspin.player"):
+        assert player.lower_group_volume(80, 0.25)
+        player.restore_group_volume()
+
+    assert fake.commands() == ["vol 20", "vol 80"]
+    assert saved.call_args_list == [((80, 20),), ((None, None),)]
+    assert "Sendspin group volume ducked from 80 to 20, factor 0.25" in caplog.text
+    assert "Sendspin group volume restored to 80" in caplog.text
+
+
+def test_volume_set_while_group_is_ducked_stays_ducked(tmp_path, fake):
+    player = connected_player(tmp_path / "control.sock")
+    player.lower_group_volume(80, 0.5)
+    player.set_volume(60)
+    player.restore_group_volume()
+
+    assert fake.commands() == ["vol 40", "vol 30", "vol 60"]
+
+
+def test_restore_group_volume_without_ducking_does_nothing(tmp_path, fake):
+    player = connected_player(tmp_path / "control.sock")
+    player.restore_group_volume()
+    assert fake.commands() == []
+
+
+def test_lower_group_volume_reports_a_refused_command(tmp_path, fake):
+    player = connected_player(tmp_path / "control.sock")
+    fake.refuse = True
+    assert not player.lower_group_volume(80, 0.5)
+    player.restore_group_volume()
+    assert fake.commands() == ["vol 40"]
+
+
+def test_stop_for_duck_and_start_after_duck(tmp_path, fake):
+    player = connected_player(tmp_path / "control.sock")
+    assert player.stop_for_duck()
+    player.start_after_duck()
+    player.start_after_duck()
+
+    assert fake.commands() == ["stop", "play"]
+
+
+def test_start_after_duck_without_stop_does_nothing(tmp_path, fake):
+    player = connected_player(tmp_path / "control.sock")
+    player.start_after_duck()
+    assert fake.commands() == []
+
+
+@pytest.mark.usefixtures("fake")
+def test_current_status_reads_without_changing_the_connection(tmp_path):
+    player = SendspinPlayer(tmp_path / "control.sock")
+    assert player.current_status() == SendspinStatus(state="playing", volume=80, muted=False)
+    assert not player.is_connected
+
+
+@pytest.mark.usefixtures("fake")
+def test_polling_lets_the_switch_catch_up_while_connected(tmp_path):
+    refreshed = threading.Event()
+    player = connected_player(tmp_path / "control.sock")
+    player.start_polling(lambda status: None, refreshed.set)
+
+    assert refreshed.wait(2.5)
