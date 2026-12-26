@@ -15,8 +15,10 @@ ended sound. The same applies to the pause before a follow-up question and to a 
 
 import logging
 import threading
+import time
 from enum import Enum
-from typing import Any, Dict, Optional, Union
+from functools import wraps
+from typing import Any, Callable, Concatenate, Dict, Optional, ParamSpec, Union
 
 # pylint: disable=no-name-in-module
 from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]
@@ -90,6 +92,20 @@ class PipelineStop(str, Enum):
         return stop
 
 
+_P = ParamSpec("_P")
+
+
+def _serialized(method: Callable[Concatenate["StandardPipeline", _P], None]) -> Callable[Concatenate["StandardPipeline", _P], None]:
+    """Serialize microphone, HA and peripheral transitions with player and timer callbacks."""
+
+    @wraps(method)
+    def run(self: "StandardPipeline", /, *args: _P.args, **kwargs: _P.kwargs) -> None:
+        with self._lock:  # pylint: disable=protected-access
+            method(self, *args, **kwargs)
+
+    return run
+
+
 class StandardPipeline:  # pylint: disable=too-many-instance-attributes
     """The standard voice pipeline, see the module docstring."""
 
@@ -101,6 +117,12 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         """
         self.state = state
         self._connection = connection
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._awaiting_start = False
+        self._replacement: Optional[str] = None
+        self._buffer: list[tuple[bytes, Optional[bytes]]] = []
+        self._buffer_size = 0
 
         self._is_streaming_audio = False
         self._tts_url: Optional[str] = None
@@ -128,7 +150,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
 
     @property
     def active(self) -> bool:
-        """Whether a voice pipeline is running, in which case wake words are ignored."""
+        """Whether a voice pipeline is running."""
         return self._pipeline_active
 
     @property
@@ -140,6 +162,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
     # Voice pipeline event handler
     # ------------------------------------------------------------------
 
+    @_serialized
     def handle_voice_event(self, event_type: VoiceAssistantEventType, data: Dict[str, str]) -> None:
         """
         Handle an event of the run in Home Assistant.
@@ -148,9 +171,18 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         """
         _LOGGER.info("Voice event: type=%s, data=%s", event_type.name, data)
 
-        if self._run_aborted and event_type != VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START:
+        if self._awaiting_start and event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START:
+            self._awaiting_start = False
+            self._run_aborted = False
+            if self._replacement is not None:
+                # Finish the handoff on the microphone thread. Inline HA writes could overtake
+                # earlier audio still queued on the event loop by that thread.
+                self._run_aborted = True
+                return
+
+        if self._run_aborted and (self.state.interrupt_on_wake_word or event_type != VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START):
             _LOGGER.debug("Ignoring voice event %s of the run that was stopped", event_type.name)
-            if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END:
+            if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END and not self.state.interrupt_on_wake_word:
                 self._run_aborted = False
             return
 
@@ -213,14 +245,14 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         elif event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END:
             self._is_streaming_audio = False
             self._run_requested = False
+            self._awaiting_start = False
             if not self._tts_played:
                 self._pipeline_active = False
                 # The pipeline ended sound is for the user's own run, not one another satellite answers
                 # and not one that stopped after speech recognition (the transcript is handled elsewhere).
                 stt_only_run = self._stt_text_received and not self._intent_started
                 self._tts_finished(pipeline_ended=not (self._run_taken_by_other or stt_only_run))
-            # When TTS is playing, keep _pipeline_active = True to block
-            # false wake word detections from speaker audio feedback.
+            # Keep the conversation active during playback, even after HA has finished.
             # _tts_finished() callback will clear it when playback ends.
 
             self._tts_played = False
@@ -237,6 +269,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
     # Announcements
     # ------------------------------------------------------------------
 
+    @_serialized
     def announce(self, msg: VoiceAssistantAnnounceRequest) -> None:
         """
         Play a voice announcement of Home Assistant, with its pre-announcement sound.
@@ -256,32 +289,46 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         self._announce_ducking = True
         self.duck(owner="announce")
         self._emit(LVAEvent.TTS_SPEAKING)
-        self.state.tts_player.play(urls, done_callback=self._tts_finished)
+        self.state.tts_player.play(urls, done_callback=self._guard(self._tts_finished))
 
     # ------------------------------------------------------------------
     # Audio streaming
     # ------------------------------------------------------------------
 
     # handle_audio — both channels in ONE message
+    @_serialized
     def handle_audio(self, audio_chunk: bytes, audio_chunk_2: Optional[bytes] = None) -> None:
         """
         Stream a chunk of microphone audio to Home Assistant while the pipeline listens and the microphone is not muted.
         :param audio_chunk: Channel 0 after LVA's processing (``data``).
         :param audio_chunk_2: Channel 0 before LVA's processing (``data2``), None if not available.
         """
+        if self._replacement is not None and not self._awaiting_start and not self.state.muted:
+            phrase, frames = self._replacement, self._buffer
+            self._clear_replacement()
+            self._abort_run()
+            self._request_run(phrase)
+            for frame, raw in frames:
+                self._send_audio(frame, raw)
+
+        if self._replacement is not None and not self.state.muted:
+            self._buffer_size += len(audio_chunk)
+            if self._buffer_size > 2 * 16000 * 2:
+                _LOGGER.warning("Timed out waiting for the interrupted run to start")
+                self.stop_listening()
+            else:
+                self._buffer.append((audio_chunk, audio_chunk_2))
+            return
+
         if not self._is_streaming_audio or self.state.muted:
             return
-        use_data2 = _HAS_AUDIO_DATA2 and audio_chunk_2 is not None
-        _LOGGER.debug("Sending audio with %d channel(s)", 2 if use_data2 else 1)
-        if use_data2:
-            self._connection.send_messages([VoiceAssistantAudio(data=audio_chunk, data2=audio_chunk_2)])
-        else:
-            self._connection.send_messages([VoiceAssistantAudio(data=audio_chunk)])
+        self._send_audio(audio_chunk, audio_chunk_2)
 
     # ------------------------------------------------------------------
     # Wake word / stop
     # ------------------------------------------------------------------
 
+    @_serialized
     def wakeup(self, wake_word: Union[MicroWakeWord, OpenWakeWord], detection: Optional[DetectionResult] = None) -> None:
         """
         Start the voice pipeline after a wake word detection.
@@ -293,18 +340,25 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
             # Don't respond to wake words when muted (voice_assistant.stop behavior)
             return
 
-        if self._pipeline_active:
+        if self.state.interrupt_on_wake_word and self.announcing:
+            return
+
+        if self._pipeline_active and not self.state.interrupt_on_wake_word:
             _LOGGER.debug("Ignoring wake word - pipeline already active")
             return
 
         # Home Assistant compares the phrase with the name in its wake word selection to choose the pipeline
         wake_word_phrase = name_for_wake_word_id(detection.wake_word_id, self.state.available_wake_words) if detection is not None else wake_word.wake_word  # type: ignore[union-attr]
         _LOGGER.debug("Detected wake word: %s", wake_word_phrase)
+        if self._pipeline_active:
+            self._interrupt(wake_word_phrase, detection)
+            return
 
         self._pipeline_active = True
         self._emit(LVAEvent.WAKE_WORD_DETECTED, _detection_event_data(detection))
         self._begin_conversation(wake_word_phrase)
 
+    @_serialized
     def start_listening(self) -> None:
         """
         Start the voice pipeline from a button press, like :meth:`wakeup` but without a wake word phrase.
@@ -327,6 +381,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         self._pipeline_active = True
         self._begin_conversation("")
 
+    @_serialized
     def stop_listening(self) -> None:
         """
         End the active pipeline in any phase. Ringing timers are not touched.
@@ -336,6 +391,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         follow-up question and while a sound plays before listening, the assistant does not listen. These stops end with the
         pipeline ended sound.
         """
+        self._clear_replacement()
         stop = PipelineStop.for_phase(
             run_requested=self._run_requested and self._pipeline_active,
             reply_started=self._tts_played,
@@ -371,7 +427,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
 
         self.state.stop_word_requests.request(_STOP_WORD_OWNER, self.stop_listening)
         self._emit(LVAEvent.TTS_SPEAKING)
-        self.state.tts_player.play(self._tts_url, done_callback=self._tts_finished)
+        self.state.tts_player.play(self._tts_url, done_callback=self._guard(self._tts_finished))
 
     # ------------------------------------------------------------------
     # Ducking
@@ -395,13 +451,24 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
     # Mute and connection lifecycle
     # ------------------------------------------------------------------
 
+    @_serialized
     def mute(self) -> None:
         """Stop streaming and stop the assistant player because the microphone was muted (voice_assistant.stop behavior)."""
+        if self._replacement is not None:
+            self._clear_replacement()
+            self._abort_run()
+            self._pipeline_active = False
+            self.unduck()
+            self._emit(LVAEvent.IDLE)
+            return
         self._is_streaming_audio = False
         self.state.tts_player.stop()
 
+    @_serialized
     def reset(self) -> None:
         """Forget the conversation of a connection that was lost. Playback and ducking are left to :meth:`end_after_last_disconnect`."""
+        self._clear_replacement()
+        self._awaiting_start = False
         self._is_streaming_audio = False
         self._tts_url = None
         self._tts_played = False
@@ -428,6 +495,57 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    def _send_audio(self, audio_chunk: bytes, audio_chunk_2: Optional[bytes]) -> None:
+        use_data2 = _HAS_AUDIO_DATA2 and audio_chunk_2 is not None
+        _LOGGER.debug("Sending audio with %d channel(s)", 2 if use_data2 else 1)
+        if use_data2:
+            self._connection.send_messages([VoiceAssistantAudio(data=audio_chunk, data2=audio_chunk_2)])
+        else:
+            self._connection.send_messages([VoiceAssistantAudio(data=audio_chunk)])
+
+    def _guard(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Keep a stopped player's callback or a pending timer out of the replacement turn."""
+        generation = self._generation
+
+        def guarded() -> None:
+            with self._lock:
+                if generation == self._generation:
+                    callback()
+
+        return guarded
+
+    def _clear_replacement(self) -> None:
+        self._replacement = None
+        self._buffer = []
+        self._buffer_size = 0
+
+    def _interrupt(self, phrase: str, detection: Optional[DetectionResult]) -> None:
+        started = time.monotonic()
+        self._generation += 1
+        self._clear_replacement()
+        self._follow_up_pending = False
+        self._listening_pending = False
+        self._continue_conversation = False
+        self._is_streaming_audio = False
+        self._tts_url = None
+        self._tts_played = False
+        self.state.stop_word_requests.release(_STOP_WORD_OWNER)
+        self.state.tts_player.stop()
+        self._wake_word_phrase = phrase
+        self.duck()
+        self._emit(LVAEvent.WAKE_WORD_DETECTED, _detection_event_data(detection))
+
+        # HA events have no turn id. Consume an outstanding START before sending another request.
+        if self._awaiting_start:
+            self._replacement = phrase
+        else:
+            if self._run_requested:
+                self._abort_run()
+            self._run_aborted = True
+            self._request_run(phrase)
+        self._emit(LVAEvent.LISTENING)
+        _LOGGER.debug("Wake interruption ready in %.1f ms (buffering=%s)", (time.monotonic() - started) * 1000, self._replacement is not None)
 
     def _emit(self, event: LVAEvent, data: Optional[Dict[str, Any]] = None) -> None:
         """
@@ -502,14 +620,14 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
                     # The sound plays first, so the microphone does not stream it back to Home Assistant
                     _LOGGER.debug("Playing continued conversation sound before listening")
                     self._listening_pending = True
-                    self.state.tts_player.play(self.state.continue_conversation_sound, done_callback=self._on_continued_conversation_sound_finished)
+                    self.state.tts_player.play(self.state.continue_conversation_sound, done_callback=self._guard(self._on_continued_conversation_sound_finished))
 
-            threading.Timer(self.state.continue_conversation_delay, _start_continued_conversation).start()
+            threading.Timer(self.state.continue_conversation_delay, self._guard(_start_continued_conversation)).start()
         elif pipeline_ended and self.state.pipeline_ended_sound:
             _LOGGER.debug("Playing pipeline ended sound")
             # Keep the pipeline active so the sound can't trigger the wake word.
             self._pipeline_active = True
-            self.state.tts_player.play(self.state.pipeline_ended_sound, done_callback=self._pipeline_ended_sound_finished)
+            self.state.tts_player.play(self.state.pipeline_ended_sound, done_callback=self._guard(self._pipeline_ended_sound_finished))
         else:
             self._continue_conversation = False
             self.unduck()
@@ -558,7 +676,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
             self._listening_pending = True
             self.state.tts_player.play(
                 sound,
-                done_callback=lambda: self._on_wakeup_sound_finished(wake_word_phrase),
+                done_callback=self._guard(lambda: self._on_wakeup_sound_finished(wake_word_phrase)),
             )
 
     def _request_run(self, wake_word_phrase: str) -> None:
@@ -567,6 +685,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         :param wake_word_phrase: Name of the wake word that started the conversation, empty if none did.
         """
         self._connection.send_messages([_pipeline_start_request(wake_word_phrase)])
+        self._awaiting_start = self.state.interrupt_on_wake_word
         self._run_requested = True
         self._is_streaming_audio = True
 
@@ -575,6 +694,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         _LOGGER.debug("Aborting the run in Home Assistant (streaming audio: %s)", self._is_streaming_audio)
         self._is_streaming_audio = False
         self._run_requested = False
+        self._awaiting_start = False
         self._run_aborted = True
         self._connection.send_messages([VoiceAssistantRequest(start=False)])
 
@@ -607,7 +727,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         _LOGGER.debug("Playing pipeline ended sound after the stop")
         # Keep the pipeline active so the sound can't trigger the wake word.
         self._pipeline_active = True
-        self.state.tts_player.play(self.state.pipeline_ended_sound, done_callback=self._pipeline_ended_sound_finished)
+        self.state.tts_player.play(self.state.pipeline_ended_sound, done_callback=self._guard(self._pipeline_ended_sound_finished))
 
 
 def _detection_event_data(detection: Optional[DetectionResult]) -> Optional[Dict[str, Any]]:

@@ -1,10 +1,12 @@
 """Stopping the voice pipeline in every phase (satellite.pipeline.stop_listening(), used by stop_pipeline and listening_stop)."""
 
 import logging
+import sys
 from unittest.mock import MagicMock, call
 
+import numpy as np
 import pytest
-from aioesphomeapi.api_pb2 import VoiceAssistantRequest  # type: ignore[attr-defined]
+from aioesphomeapi.api_pb2 import VoiceAssistantAudio, VoiceAssistantRequest  # type: ignore[attr-defined]
 from aioesphomeapi.model import VoiceAssistantEventType
 
 from linux_voice_assistant.peripheral_api import LVAEvent
@@ -324,8 +326,9 @@ def test_button_start_waits_for_the_start_listening_sound_with_listen_during_wak
     satellite.pipeline._emit.assert_called_once_with(LVAEvent.LISTENING)
 
 
-def test_disconnect_during_the_wake_sound_goes_idle_without_the_ended_sound(tmp_path):
-    satellite = _satellite(tmp_path)
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_disconnect_during_the_wake_sound_goes_idle_without_the_ended_sound(tmp_path, interrupt):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=interrupt)
     satellite.state.connections.append(satellite)
     satellite.pipeline.wakeup(MagicMock(wake_word="Hey Jarvis"))
     _reset(satellite)
@@ -336,3 +339,201 @@ def test_disconnect_during_the_wake_sound_goes_idle_without_the_ended_sound(tmp_
     assert satellite.state.tts_player.played == []
     assert call(LVAEvent.IDLE) in satellite.pipeline._emit.call_args_list
     assert call(LVAEvent.LISTENING) not in satellite.pipeline._emit.call_args_list
+
+
+def _event(satellite, name, **data):
+    satellite.pipeline.handle_voice_event(VoiceAssistantEventType["VOICE_ASSISTANT_" + name], data)
+
+
+def _wake(satellite, phrase="Okay Nabu"):
+    satellite.pipeline.wakeup(MagicMock(wake_word=phrase))
+
+
+@pytest.mark.parametrize("phase", ["recording", "thinking", "streaming", "reply"])
+def test_wake_replaces_one_turn_without_old_reply_or_idle(tmp_path, phase):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    player = satellite.state.tts_player
+    satellite.state.timer_alarm.stop_ringing = MagicMock(wraps=satellite.state.timer_alarm.stop_ringing)
+    _wake(satellite)
+    _event(satellite, "RUN_START", url="old")
+    satellite.pipeline.handle_audio(b"previous")
+    if phase != "recording":
+        _event(satellite, "STT_END", text="Rome")
+        _event(satellite, "INTENT_START")
+    if phase in ("streaming", "reply"):
+        _event(satellite, "INTENT_PROGRESS", tts_start_streaming="1")
+        _event(satellite, "INTENT_END", continue_conversation="1")
+        assert player.played[-1] == "old"
+    if phase == "reply":
+        _event(satellite, "RUN_END")
+    callback = player.callback
+    _reset(satellite)
+    _wake(satellite)
+    if callback:
+        callback()
+    _event(satellite, "TTS_END", url="stale")
+    _event(satellite, "RUN_END")
+    _event(satellite, "TTS_END", url="also stale")
+    satellite.pipeline.handle_audio(b"lights", b"raw")
+    messages = _sent(satellite)
+    assert [m.start for m in messages if isinstance(m, VoiceAssistantRequest)] == ([True] if phase == "reply" else [False, True])
+    assert messages[-2].wake_word_phrase == "Okay Nabu"
+    assert (messages[-1].data, messages[-1].data2) == (b"lights", b"raw")
+    assert player.played == []
+    assert player.stop_calls == 1
+    assert satellite.pipeline._emit.call_args_list == [call(LVAEvent.WAKE_WORD_DETECTED, None), call(LVAEvent.LISTENING)]
+    _event(satellite, "RUN_START")
+    _event(satellite, "TTS_END", url="new")
+    _event(satellite, "RUN_END")
+    player.finish()
+    assert player.played == ["new"]
+    assert not satellite.pipeline.active
+    satellite.pipeline._emit.assert_called_with(LVAEvent.IDLE)
+    satellite.state.timer_alarm.stop_ringing.assert_called_once_with(report_idle=False)
+
+
+def test_latest_pending_wake_keeps_only_its_audio(tmp_path):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    _wake(satellite, "A")
+    _wake(satellite, "B")
+    satellite.pipeline.handle_audio(b"B")
+    _wake(satellite, "C")
+    satellite.pipeline.handle_audio(b"C1", b"raw")
+    satellite.pipeline.handle_audio(b"C2")
+    assert len(_sent(satellite)) == 1
+    _event(satellite, "RUN_START", url="A")
+    _event(satellite, "RUN_END")
+    assert len(_sent(satellite)) == 1
+    satellite.pipeline.handle_audio(b"C3")
+    _event(satellite, "RUN_START", url="C")
+    first, abort, latest, *audio = _sent(satellite)
+    assert (first.wake_word_phrase, abort, latest.wake_word_phrase) == ("A", ABORT, "C")
+    assert [frame.data for frame in audio] == [b"C1", b"C2", b"C3"]
+    assert audio[0].data2 == b"raw"
+
+
+@pytest.mark.parametrize("action", ["mute", "reset", "stop_listening", "overflow"])
+def test_cancel_pending_wake_discards_audio(tmp_path, action):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True, pipeline_ended_sound="")
+    _wake(satellite)
+    _wake(satellite)
+    satellite.pipeline.handle_audio(b"private")
+    _reset(satellite)
+    if action == "overflow":
+        satellite.pipeline.handle_audio(bytes(64000))
+    else:
+        getattr(satellite.pipeline, action)()
+    if action != "reset":
+        _event(satellite, "RUN_START")
+        _event(satellite, "TTS_END", url="old")
+    assert _sent(satellite) == ([] if action == "reset" else [ABORT])
+    assert not satellite.pipeline.active
+    assert satellite.state.tts_player.played == []
+
+
+def test_interruption_invalidates_follow_up(tmp_path, timer):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True)
+    satellite.pipeline._continue_conversation = True
+    satellite.pipeline._tts_finished()
+    delayed = timer.call_args.args[1]
+    _reset(satellite)
+    _wake(satellite)
+    delayed()
+    assert len(_sent(satellite)) == 1
+    assert _sent(satellite)[0].wake_word_phrase == "Okay Nabu"
+
+
+def test_wake_does_not_replace_by_default_or_when_muted_or_announcing(tmp_path):
+    satellite = _satellite(tmp_path, listen_during_wake_sound=True)
+    _wake(satellite)
+    _reset(satellite)
+    _wake(satellite)
+    satellite.state.interrupt_on_wake_word = True
+    satellite.state.muted = True
+    _wake(satellite)
+    satellite.state.muted = False
+    satellite.pipeline._announce_ducking = True
+    _wake(satellite)
+    assert _sent(satellite) == []
+    assert satellite.state.tts_player.stop_calls == 0
+
+
+def test_interruption_during_initial_chime_cannot_start_twice(tmp_path):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True)
+    _wake(satellite)
+    callback = satellite.state.tts_player.callback
+    _wake(satellite)
+    callback()
+    assert len(_sent(satellite)) == 1
+    assert _sent(satellite)[0].start
+    assert satellite.state.tts_player.played == [satellite.state.wakeup_sound]
+
+
+def test_detection_frame_belongs_only_to_replacement(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "soundcard", MagicMock())
+    from linux_voice_assistant import __main__ as main
+
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True, audio_input_channels=1)
+    _wake(satellite)
+    _event(satellite, "RUN_START")
+    _reset(satellite)
+    recorder = MagicMock()
+    frames = [np.full(160, level, dtype=np.float32) for level in (0.1, 0.2, 0.3)]
+    recorder.return_value.__enter__.return_value.record.side_effect = [*frames, KeyboardInterrupt]
+    monkeypatch.setattr(main, "ReconnectingRecorder", recorder)
+    monkeypatch.setattr(main, "select_active_wake_words", lambda state: [])
+    monkeypatch.setattr(main, "MicroWakeWordFeatures", MagicMock())
+    monkeypatch.setattr(main, "process_stop_word", lambda *args: (False, False))
+    words = [(MagicMock(wake_word=phrase), None) for phrase in ("first", "second")]
+    detector = MagicMock(side_effect=[([], None), (words, main.time.monotonic())])
+    monkeypatch.setattr(main, "process_wake_words", detector)
+    with pytest.raises(KeyboardInterrupt):
+        main.process_audio(satellite.state, MagicMock(), 160, MagicMock())
+    old, abort, start, boundary, live = [message for message in _sent(satellite) if isinstance(message, (VoiceAssistantAudio, VoiceAssistantRequest))]
+    assert abort == ABORT
+    assert start.start and start.wake_word_phrase == "first"
+    assert [msg.data for msg in (old, boundary, live)] == [main._float_to_pcm16(frame, 1.0) for frame in frames]
+    assert boundary.data2 == boundary.data
+    assert detector.call_count == 2
+
+
+@pytest.mark.parametrize("timer_ringing", [False, True])
+def test_interruptible_disconnect_releases_only_speech(tmp_path, timer_ringing):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    state = satellite.state
+    state.connections.append(satellite)
+    _wake(satellite)
+    _event(satellite, "RUN_START")
+    _event(satellite, "TTS_END", url="speech")
+    _event(satellite, "RUN_END")
+    assert state.stop_word_requests.active
+    if timer_ringing:
+        state.timer_alarm.add_switch_timer()
+    satellite.connection_lost(None)
+    assert state.stop_word_requests.active == timer_ringing
+    assert state.timer_alarm.ringing == timer_ringing
+    state.stop_word_requests.handle_detection()
+    assert not state.stop_word_requests.active
+    assert not state.timer_alarm.ringing
+
+
+def test_pending_start_does_not_overtake_queued_audio(tmp_path):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    _wake(satellite)
+    queued = []
+    wire = []
+    satellite.send_messages.side_effect = queued.extend
+    satellite.pipeline.handle_audio(b"previous")
+    _wake(satellite)
+    satellite.pipeline.handle_audio(b"boundary")
+    satellite.send_messages.side_effect = wire.extend
+    _event(satellite, "RUN_START")
+    assert not wire
+    satellite.send_messages.side_effect = queued.extend
+    satellite.pipeline.handle_audio(b"next")
+    wire.extend(queued)
+    assert len(wire) == 5
+    assert wire[0].data == b"previous"
+    assert wire[1] == ABORT
+    assert wire[2].start
+    assert (wire[3].data, wire[4].data) == (b"boundary", b"next")

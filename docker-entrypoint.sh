@@ -181,6 +181,10 @@ if [ -n "${WAKE_WORD_VERIFICATION_TIMEOUT}" ]; then
   EXTRA_ARGS+=( "--wake-word-verification-timeout" "$WAKE_WORD_VERIFICATION_TIMEOUT" )
 fi
 
+if [ "$INTERRUPT_ON_WAKE_WORD" = "1" ]; then
+  EXTRA_ARGS+=( "--interrupt-on-wake-word" )
+fi
+
 if [ "$LISTEN_DURING_WAKE_SOUND" = "1" ]; then
   EXTRA_ARGS+=( "--listen-during-wake-sound" )
 fi

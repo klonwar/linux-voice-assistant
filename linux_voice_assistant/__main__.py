@@ -33,6 +33,7 @@ from .models import Preferences, ServerState, initial_stop_word_threshold
 from .mpv_player import MpvMediaPlayer
 from .network import EsphomeEndpoint, follow_interface_address
 from .peripheral_api import LVAEvent, PeripheralAPIServer
+from .pipeline import StandardPipeline
 from .pipeline.choice import stored_pipeline_choice
 from .player.output_devices import list_output_devices, output_device_exists
 from .player.system_volume import apply_startup_volume, create_system_volume, start_system_volume
@@ -384,6 +385,11 @@ async def main() -> None:
         help="Seconds before a ringing timer auto-stops, 0 = ring until stopped (default: 900)",
     )
     parser.add_argument(
+        "--interrupt-on-wake-word",
+        action="store_true",
+        help="Allow a new wake word to replace the current Standard conversation",
+    )
+    parser.add_argument(
         "--listen-during-wake-sound",
         action="store_true",
         help="Start listening immediately after wake word detection, without waiting for the wake sound to finish",
@@ -686,6 +692,7 @@ async def main() -> None:
         mic_noise_suppression=preferences.mic_noise_suppression,
         audio_input_channels=args.audio_input_channels,
         timer_max_ring_seconds=args.timer_max_ring_seconds,
+        interrupt_on_wake_word=args.interrupt_on_wake_word,
         listen_during_wake_sound=args.listen_during_wake_sound,
     )
 
@@ -1039,24 +1046,34 @@ def process_audio(state: ServerState, mic, block_size: int, microphone_activity:
                 try:
                     # data=ch0 (after WebRTC gain/noise suppression), data2=ch0 before any WebRTC processing
                     audio_chunk_2 = audio_chunk_unprocessed
-                    if satellite is not None:
-                        satellite.pipeline.handle_audio(audio_chunk, audio_chunk_2)
+                    pipeline = satellite.pipeline if satellite is not None else None
+                    interruptible = state.interrupt_on_wake_word and isinstance(pipeline, StandardPipeline)
+                    if pipeline is not None and not interruptible:
+                        pipeline.handle_audio(audio_chunk, audio_chunk_2)
 
                     assert micro_features is not None
                     micro_inputs.clear()
                     micro_inputs.extend(micro_features.process_streaming(audio_chunk))
 
-                    wake_word_running = gate_wake_words(wake_words, oww_features, satellite is None or satellite.pipeline.active, wake_word_running)
-                    if wake_word_running and satellite is not None:
+                    wake_word_running = gate_wake_words(wake_words, oww_features, pipeline is None or (pipeline.announcing if interruptible else pipeline.active), wake_word_running)
+                    if wake_word_running and pipeline is not None:
                         if has_oww:
                             assert oww_features is not None
                             oww_inputs.clear()
                             oww_inputs.extend(oww_features.process_streaming(audio_chunk))
 
                         now = time.monotonic()
-                        detections, last_active = process_wake_words(state, wake_words, micro_inputs, oww_inputs, last_active, now)
-                        for wake_word, detection in detections:
-                            satellite.pipeline.wakeup(wake_word, detection)
+                        if not interruptible or last_active is None or now - last_active >= 0.5:
+                            detections, last_active = process_wake_words(state, wake_words, micro_inputs, oww_inputs, last_active, now)
+                            for wake_word, detection in detections:
+                                pipeline.wakeup(wake_word, detection)
+                                if interruptible:
+                                    wake_word_running = False
+                                    break
+
+                    # Route the detection frame to the new turn, including speech overlapping the wake word.
+                    if interruptible and pipeline is not None:
+                        pipeline.handle_audio(audio_chunk, audio_chunk_2)
 
                     stopped, stop_word_running = process_stop_word(state, micro_inputs, stop_word_running)
 

@@ -312,6 +312,7 @@ class ServerState:
     home_assistant_time_offset: float = 0.0
     # Requests for the timer list of Home Assistant, see TimerSync in timers.py.
     timer_sync: TimerSync = field(default_factory=TimerSync)
+    interrupt_on_wake_word: bool = False
     listen_during_wake_sound: bool = False
     # Download of wake words chosen in Home Assistant, see wake_word/download.py. A newer selection cancels it, also from a new connection.
     wake_word_download: "Optional[asyncio.Task]" = None
