@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
-from aioesphomeapi.api_pb2 import VoiceAssistantAudio, VoiceAssistantRequest  # type: ignore[attr-defined]
+from aioesphomeapi.api_pb2 import VoiceAssistantAnnounceRequest, VoiceAssistantAudio, VoiceAssistantRequest  # type: ignore[attr-defined]
 from aioesphomeapi.model import VoiceAssistantEventType
 
 from linux_voice_assistant.peripheral_api import LVAEvent
@@ -537,3 +537,132 @@ def test_pending_start_does_not_overtake_queued_audio(tmp_path):
     assert wire[1] == ABORT
     assert wire[2].start
     assert (wire[3].data, wire[4].data) == (b"boundary", b"next")
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("ringing", [False, True])
+def test_spoken_stop_ends_interruptible_reply(tmp_path, timer, streaming, ringing):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    state = satellite.state
+    _wake(satellite)
+    _event(satellite, "RUN_START", url="story")
+    _event(satellite, "INTENT_PROGRESS", tts_start_streaming="1")
+    if not streaming:
+        _event(satellite, "INTENT_END", continue_conversation="1")
+        _event(satellite, "RUN_END")
+    if ringing:
+        state.timer_alarm.add_switch_timer()
+    callback = state.tts_player.callback
+    _reset(satellite)
+
+    state.stop_word_requests.handle_detection()
+    callback()
+    _event(satellite, "INTENT_END", continue_conversation="1")
+    _event(satellite, "TTS_END", url="stale")
+    _event(satellite, "RUN_END")
+    satellite.pipeline.handle_audio(b"private")
+
+    assert [type(msg).__name__ for msg in _sent(satellite)] == (["VoiceAssistantRequest"] if streaming else []) + ["VoiceAssistantAnnounceFinished"]
+    if streaming:
+        assert _sent(satellite)[0] == ABORT
+    assert satellite.pipeline._emit.call_args_list == [call(LVAEvent.TTS_FINISHED), call(LVAEvent.IDLE)]
+    assert not satellite.pipeline.active
+    assert not state.stop_word_requests.active
+    assert not state.timer_alarm.ringing
+    assert state.tts_player.played == []
+    assert state.tts_player.stop_calls == 1
+    assert call.unduck(owner="conversation") in state.ducking.calls.mock_calls
+    timer.assert_not_called()
+
+    _wake(satellite)
+    _event(satellite, "RUN_START")
+    _event(satellite, "TTS_END", url="fresh")
+    assert state.tts_player.played[-1] == "fresh"
+
+
+@pytest.mark.parametrize("finish", ["natural", "peripheral", "default_stop"])
+def test_other_reply_endings_preserve_follow_up(tmp_path, timer, finish):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=finish != "default_stop", listen_during_wake_sound=True)
+    _wake(satellite)
+    _event(satellite, "RUN_START")
+    _event(satellite, "INTENT_END", continue_conversation="1")
+    _event(satellite, "TTS_END", url="question")
+    _event(satellite, "RUN_END")
+    _reset(satellite)
+    if finish == "natural":
+        satellite.state.tts_player.finish()
+    elif finish == "peripheral":
+        satellite.pipeline.stop_listening()
+    else:
+        satellite.state.stop_word_requests.handle_detection()
+    timer.call_args.args[1]()
+    assert [m.start for m in _sent(satellite) if isinstance(m, VoiceAssistantRequest)] == [True]
+
+
+def test_late_spoken_stop_does_not_cancel_natural_follow_up(tmp_path, timer):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    state = satellite.state
+    state.stop_word_requests.request = MagicMock(wraps=state.stop_word_requests.request)
+    _wake(satellite)
+    _event(satellite, "RUN_START")
+    _event(satellite, "INTENT_END", continue_conversation="1")
+    _event(satellite, "TTS_END", url="question")
+    delayed_stop = state.stop_word_requests.request.call_args.args[1]
+    _event(satellite, "RUN_END")
+    _reset(satellite)
+    state.tts_player.finish()
+    delayed_stop()
+    timer.call_args.args[1]()
+    assert [type(msg).__name__ for msg in _sent(satellite)] == ["VoiceAssistantAnnounceFinished", "VoiceAssistantRequest"]
+    assert _sent(satellite)[1].start
+    assert state.tts_player.stop_calls == 0
+
+
+@pytest.mark.parametrize("reply_first", [False, True])
+def test_spoken_stop_tracks_replaced_playback(tmp_path, reply_first):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    state = satellite.state
+    state.stop_word_requests.request = MagicMock(wraps=state.stop_word_requests.request)
+    _wake(satellite)
+    _event(satellite, "RUN_START")
+    announcement = VoiceAssistantAnnounceRequest(media_id="notice")
+    if reply_first:
+        _event(satellite, "TTS_END", url="reply")
+    else:
+        satellite.pipeline.announce(announcement)
+    delayed_stop = state.stop_word_requests.request.call_args.args[1]
+    delayed_finish = state.tts_player.callback
+    if reply_first:
+        satellite.pipeline.announce(announcement)
+    else:
+        _event(satellite, "TTS_END", url="reply")
+    _event(satellite, "RUN_END")
+    _reset(satellite)
+    delayed_stop()
+    delayed_finish()
+    assert state.tts_player.stop_calls == 0
+    assert state.stop_word_requests.active
+    state.stop_word_requests.handle_detection()
+    assert state.tts_player.stop_calls == 1
+    assert not state.stop_word_requests.active
+    assert not satellite.pipeline.announcing
+    assert not satellite.pipeline.active
+    assert [type(msg).__name__ for msg in _sent(satellite)] == ["VoiceAssistantAnnounceFinished"]
+
+
+def test_spoken_stop_after_announcement_finished_while_thinking(tmp_path):
+    satellite = _satellite(tmp_path, interrupt_on_wake_word=True, listen_during_wake_sound=True)
+    _wake(satellite)
+    _event(satellite, "RUN_START")
+    _event(satellite, "INTENT_START")
+    satellite.pipeline.announce(VoiceAssistantAnnounceRequest(media_id="notice"))
+    satellite.state.tts_player.finish()
+    _event(satellite, "TTS_END", url="reply")
+    _event(satellite, "RUN_END")
+    assert satellite.pipeline.active
+    _reset(satellite)
+    satellite.state.stop_word_requests.handle_detection()
+    assert satellite.state.tts_player.stop_calls == 1
+    assert not satellite.pipeline.active
+    assert not satellite.state.stop_word_requests.active
+    assert satellite.pipeline._emit.call_args_list == [call(LVAEvent.TTS_FINISHED), call(LVAEvent.IDLE)]

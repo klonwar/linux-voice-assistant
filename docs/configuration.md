@@ -65,7 +65,7 @@ usage: __main__.py [-h] [--name NAME] [--audio-input-device AUDIO_INPUT_DEVICE] 
 | `--wake-model-2` | `WAKE_MODEL_2` | Wake word model for the second slot (empty = no second wake word). Used only when no wake words are stored yet, see [Custom Wake Word](features.md#custom-wake-word) | empty |
 | `--stop-model` | `STOP_MODEL` | Stop model to use | `stop` |
 | `--refractory-seconds` | `REFACTORY_SECONDS` | Seconds after an accepted wake word during which further detections of any wake word are blocked and discarded (logged at debug level). `0` turns it off. See [behavior](behavior.md#talking-to-the-assistant) | 0.0 |
-| `--interrupt-on-wake-word` | `INTERRUPT_ON_WAKE_WORD` | Replace a Standard conversation on a new wake word. See [limits and testing](interruption.md). | False |
+| `--interrupt-on-wake-word` | `INTERRUPT_ON_WAKE_WORD` | Replace a Standard conversation on a new wake word. Spoken Stop during a reply ends the conversation. See [limits and testing](interruption.md). | False |
 | `--listen-during-wake-sound` | `LISTEN_DURING_WAKE_SOUND` | For wake-word detections, start listening immediately without waiting for the wake sound to finish (peripheral `start_listening` commands still wait) | False |
 | `--continue-conversation-delay` | `CONTINUE_CONVERSATION_DELAY` | Delay before mic opens for continued conversation | 0.5 |
 | `--enable-thinking-sound` | `ENABLE_THINKING_SOUND` | Enable thinking sound on startup | False |

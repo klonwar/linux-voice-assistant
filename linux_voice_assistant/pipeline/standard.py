@@ -282,7 +282,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
             urls.append(msg.preannounce_media_id)
         urls.append(msg.media_id)
 
-        self.state.stop_word_requests.request(_STOP_WORD_OWNER, self.stop_listening)
+        self._register_speech_stop(self.stop_listening)
         self._continue_conversation = msg.start_conversation
         self._wake_word_phrase = ""
 
@@ -423,9 +423,12 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
             return
 
         self._tts_played = True
+        if self.state.interrupt_on_wake_word:
+            # An announcement may have finished while HA was preparing this reply.
+            self._pipeline_active = True
         _LOGGER.debug("Playing TTS response: %s", self._tts_url)
 
-        self.state.stop_word_requests.request(_STOP_WORD_OWNER, self.stop_listening)
+        self._register_speech_stop(self._stop_spoken_reply)
         self._emit(LVAEvent.TTS_SPEAKING)
         self.state.tts_player.play(self._tts_url, done_callback=self._guard(self._tts_finished))
 
@@ -520,8 +523,8 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         self._buffer = []
         self._buffer_size = 0
 
-    def _interrupt(self, phrase: str, detection: Optional[DetectionResult]) -> None:
-        started = time.monotonic()
+    def _cancel_playback(self) -> None:
+        """Invalidate callbacks before stop() can synchronously finish the old turn."""
         self._generation += 1
         self._clear_replacement()
         self._follow_up_pending = False
@@ -532,6 +535,28 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         self._tts_played = False
         self.state.stop_word_requests.release(_STOP_WORD_OWNER)
         self.state.tts_player.stop()
+
+    def _register_speech_stop(self, handler: Callable[[], None]) -> None:
+        """Bind Stop to the current playback even when a reply and announcement replace each other."""
+        if self.state.interrupt_on_wake_word:
+            self._generation += 1
+            self.state.stop_word_requests.request(_STOP_WORD_OWNER, self._guard(handler))
+        else:
+            self.state.stop_word_requests.request(_STOP_WORD_OWNER, self.stop_listening)
+
+    def _stop_spoken_reply(self) -> None:
+        """End the reply without accepting a follow-up from the interrupted run."""
+        if not self._pipeline_active:
+            return
+        self._cancel_playback()
+        if self._run_requested:
+            self._abort_run()
+        self._run_aborted = True
+        self._tts_finished()
+
+    def _interrupt(self, phrase: str, detection: Optional[DetectionResult]) -> None:
+        started = time.monotonic()
+        self._cancel_playback()
         self._wake_word_phrase = phrase
         self.duck()
         self._emit(LVAEvent.WAKE_WORD_DETECTED, _detection_event_data(detection))
@@ -578,6 +603,9 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         Clean up after playback ended or the pipeline finished, then continue the conversation or go idle.
         :param pipeline_ended: True if the pipeline ended without a spoken reply, which plays the pipeline ended sound.
         """
+        if self.state.interrupt_on_wake_word:
+            # A stop detection may have copied the handler just before playback finished.
+            self._generation += 1
         self._pipeline_active = False
         self.state.stop_word_requests.release(_STOP_WORD_OWNER)
         self._connection.send_messages([VoiceAssistantAnnounceFinished()])
