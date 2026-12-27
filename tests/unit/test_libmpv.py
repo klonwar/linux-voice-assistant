@@ -15,6 +15,27 @@ def player():
         yield LibMpvPlayer()
 
 
+def test_reply_volume_follows_buttons_and_resets_on_replacement(player):
+    player.set_volume(80)
+    player.play("reply", reply=True)
+    assert player._mpv.volume == 80
+    player.set_reply_factor(0.9)
+    assert player._mpv.volume == 72
+    player.duck(0.5)
+    assert player._mpv.volume == 36
+    player.set_volume(0)
+    assert player._mpv.volume == 0
+    player.set_volume(100)
+    player.unduck()
+    assert player._mpv.volume == 90
+    player.play("chime")
+    assert player._mpv.volume == 100
+    player.set_reply_factor(0.95)
+    assert player._mpv.volume == 100
+    player.play("next-reply", reply=True)
+    assert player._mpv.volume == 95
+
+
 def test_stop_sets_idle(player):
     player.play("http://example.com/song.mp3")
     player.resume()

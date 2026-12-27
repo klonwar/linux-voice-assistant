@@ -20,6 +20,13 @@ def _pipeline(tmp_path, **state_overrides):
     return StandardPipeline(state, connection), connection
 
 
+def test_spoken_reply_volume(tmp_path):
+    pipeline, _ = _pipeline(tmp_path)
+    pipeline._tts_url = "http://reply"
+    pipeline.play_tts()
+    assert pipeline.state.tts_player.play.call_args.kwargs["reply"] is True
+
+
 def test_new_pipeline_is_idle(tmp_path):
     pipeline, _ = _pipeline(tmp_path)
 
@@ -53,6 +60,7 @@ def test_announcement_ducks_and_plays(tmp_path):
     pipeline.state.ducking.duck.assert_called_once_with(owner="announce")
     pipeline.state.tts_player.play.assert_called_once()
     assert pipeline.state.tts_player.play.call_args.args[0] == ["http://chime", "http://tts"]
+    assert pipeline.state.tts_player.play.call_args.kwargs.get("reply", False) is False
 
 
 def test_peripheral_events_go_to_the_peripheral_api(tmp_path):

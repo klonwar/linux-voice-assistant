@@ -373,7 +373,7 @@ class WakeWordVerificationPipeline:  # pylint: disable=too-many-instance-attribu
 
         self.state.stop_word_requests.request(_STOP_WORD_OWNER, self.stop_listening)
         self._emit(LVAEvent.TTS_SPEAKING)
-        self.state.tts_player.play(self._tts_url, done_callback=self._tts_finished)
+        self.state.tts_player.play(self._tts_url, done_callback=self._tts_finished, reply=True)
 
     # ------------------------------------------------------------------
     # Ducking

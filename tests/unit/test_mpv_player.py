@@ -68,6 +68,15 @@ class TestInit:
 
 
 class TestPlay:
+    def test_only_explicit_replies_use_the_factor(self):
+        player = make_player()
+        player.set_reply_factor(0.9)
+        player._mock.set_reply_factor.assert_called_once_with(0.9)
+        player.play("reply", reply=True)
+        assert player._mock.play.call_args.kwargs["reply"] is True
+        player.play(["chime", "announcement"])
+        assert player._mock.play.call_args.kwargs["reply"] is False
+
     def test_play_single_url_calls_lib_player(self):
         player = make_player()
         player.play("http://example.com/audio.mp3")

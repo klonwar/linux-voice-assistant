@@ -37,6 +37,7 @@ from .pipeline import StandardPipeline
 from .pipeline.choice import stored_pipeline_choice
 from .player.output_devices import list_output_devices, output_device_exists
 from .player.system_volume import apply_startup_volume, create_system_volume, start_system_volume
+from .player.y02_volume import follow_volume
 from .satellite import VoiceSatelliteProtocol
 from .sendspin.bridge import create_sendspin_player, start_sendspin_bridge
 from .startup_paths import check_paths, log_path_errors, required_paths
@@ -99,6 +100,7 @@ async def main() -> None:
         "--music-output-device",
         help="mpv name for the music/media output device (defaults to --audio-output-device)",
     )
+    parser.add_argument("--y02-reply-volume", action="store_true", help="Gently reduce spoken replies above 70%% on the BY Y02 PCM mixer")
     parser.add_argument(
         "--enable-volume-hardware-sync",
         type=int,
@@ -826,6 +828,7 @@ async def main() -> None:
     countdown = loop.create_task(state.timer_alarm.run_countdown())
     sendspin_stream_ducking = start_sendspin_bridge(state)
     system_volume_following = start_system_volume(state)
+    reply_volume_following = loop.create_task(follow_volume(state.tts_player.set_reply_factor)) if args.y02_reply_volume else None
 
     endpoint = EsphomeEndpoint(
         state=state,
@@ -854,6 +857,9 @@ async def main() -> None:
         if microphone_watchdog is not None:
             microphone_watchdog.cancel()
         countdown.cancel()
+        if reply_volume_following is not None:
+            reply_volume_following.cancel()
+            await asyncio.gather(reply_volume_following, return_exceptions=True)
         if sendspin_stream_ducking is not None:
             sendspin_stream_ducking.cancel()
         if system_volume_following is not None:

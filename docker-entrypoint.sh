@@ -133,6 +133,9 @@ if [ -n "${DUCK_VOLUME_REDUCTION}" ]; then
   EXTRA_ARGS+=( "--duck-volume-reduction" "$DUCK_VOLUME_REDUCTION" )
 fi
 
+if [ "${Y02_REPLY_VOLUME:-0}" = "1" ]; then
+  EXTRA_ARGS+=( "--y02-reply-volume" )
+fi
 if [ -n "${ENABLE_VOLUME_HARDWARE_SYNC}" ]; then
   EXTRA_ARGS+=( "--enable-volume-hardware-sync" "$ENABLE_VOLUME_HARDWARE_SYNC" )
 fi

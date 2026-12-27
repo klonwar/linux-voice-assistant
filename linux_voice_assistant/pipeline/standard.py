@@ -430,7 +430,7 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
 
         self._register_speech_stop(self._stop_spoken_reply)
         self._emit(LVAEvent.TTS_SPEAKING)
-        self.state.tts_player.play(self._tts_url, done_callback=self._guard(self._tts_finished))
+        self.state.tts_player.play(self._tts_url, done_callback=self._guard(self._tts_finished), reply=True)
 
     # ------------------------------------------------------------------
     # Ducking

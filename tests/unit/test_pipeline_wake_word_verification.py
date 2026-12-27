@@ -58,6 +58,20 @@ def make_pipeline(tmp_path, wanted: bool = True) -> WakeWordVerificationPipeline
     return pipeline
 
 
+def test_announcement_keeps_normal_volume(tmp_path):
+    pipeline = make_pipeline(tmp_path)
+    pipeline.announce(MagicMock(media_id="http://tts", preannounce_media_id="http://chime", text="Hello", start_conversation=False))
+    assert pipeline.state.tts_player.play.call_args.args[0] == ["http://chime", "http://tts"]
+    assert pipeline.state.tts_player.play.call_args.kwargs.get("reply", False) is False
+
+
+def test_spoken_reply_volume(tmp_path):
+    pipeline = make_pipeline(tmp_path)
+    pipeline._tts_url = "http://reply"
+    pipeline.play_tts()
+    assert pipeline.state.tts_player.play.call_args.kwargs["reply"] is True
+
+
 def sent(pipeline) -> List[Any]:
     return [message for call in pipeline._connection.send_messages.call_args_list for message in call.args[0]]
 

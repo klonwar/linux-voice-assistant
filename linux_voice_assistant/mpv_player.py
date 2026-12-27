@@ -29,17 +29,24 @@ class MpvMediaPlayer:
 
         self._log.debug("MpvMediaPlayer initialized (device=%s)", device)
 
+    def set_reply_factor(self, factor: float) -> None:
+        """Adjust only spoken conversation replies."""
+        self._player.set_reply_factor(factor)
+
     def play(
         self,
         url: Union[str, List[str]],
         done_callback: Optional[Callable[[], None]] = None,
         stop_first: bool = False,
+        *,
+        reply: bool = False,
     ) -> None:
         """
         Play a media URL.
         :param url: Media URL or list of URLs for sequential playback.
         :param done_callback: Optional callback invoked when playback finishes.
         :param stop_first: Kept for API compatibility.
+        :param reply: Mark a single spoken conversation response.
         """
         # Handle single URL vs list
         if isinstance(url, str):
@@ -67,7 +74,7 @@ class MpvMediaPlayer:
 
         # Start playing first URL
         next_url = self._playlist.pop(0)
-        self._player.play(next_url, done_callback=self._on_track_finished, stop_first=stop_first)
+        self._player.play(next_url, done_callback=self._on_track_finished, stop_first=stop_first, reply=reply)
 
     def _on_track_finished(self) -> None:
         """Called when a track finishes - plays next or invokes done callback."""

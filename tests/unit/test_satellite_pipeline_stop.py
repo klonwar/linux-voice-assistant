@@ -29,11 +29,14 @@ class _Player:
 
     def __init__(self):
         self.played = []
+        self.replies = []
         self.callback = None
         self.stop_calls = 0
 
-    def play(self, url, done_callback=None):
+    def play(self, url, done_callback=None, *, reply=False):
         self.played.append(url)
+        if reply:
+            self.replies.append(url)
         self.callback = done_callback
 
     def stop(self):
@@ -165,6 +168,7 @@ def test_next_run_is_handled_after_a_stopped_run(tmp_path):
 
     assert not satellite.pipeline._run_aborted
     assert satellite.state.tts_player.played == ["http://tts"]
+    assert satellite.state.tts_player.replies == ["http://tts"]
 
 
 def test_stop_during_the_wake_sound_of_a_button_start_does_not_listen(tmp_path, caplog):

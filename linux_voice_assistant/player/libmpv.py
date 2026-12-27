@@ -44,6 +44,8 @@ class LibMpvPlayer(AudioPlayer):
         # Volume handling
         self._user_volume: float = 100.0  # 0.0 – 100.0
         self._duck_factor: float = 1.0  # 0.0 – 1.0
+        self._reply_factor = 1.0
+        self._is_reply = False
 
         # mpv setup
         # LVA only plays audio. Subtitle tracks are disabled as well as video, because selecting one
@@ -98,16 +100,23 @@ class LibMpvPlayer(AudioPlayer):
         url: str,
         done_callback: Optional[Callable[[], None]] = None,
         stop_first: bool = True,
+        *,
+        reply: bool = False,
     ) -> None:
         """
         Start playback of a media URL.
         :param url: Media URL or local file path.
         :param done_callback: Optional callback invoked when playback finishes.
         :param stop_first: If True, start playback in paused state.
+        :param reply: Apply the current spoken reply multiplier to this track.
         """
         with self._state_lock:
             self._log.debug("play: current_state=%s", self._state)
             self._cancel_eof_timer()
+            if self._is_reply != reply:
+                self._is_reply = reply
+                if self._reply_factor != 1.0:
+                    self._apply_volume("track")
             self._done_callback = done_callback
             self._last_error = None
             self._set_state(PlayerState.LOADING)
@@ -161,6 +170,14 @@ class LibMpvPlayer(AudioPlayer):
             self._user_volume = max(0.0, min(100.0, float(volume)))
             self._apply_volume("set_volume")
 
+    def set_reply_factor(self, factor: float) -> None:
+        """Update an active reply without affecting other tracks or user volume."""
+        with self._state_lock:
+            if factor != self._reply_factor:
+                self._reply_factor = factor
+                if self._is_reply:
+                    self._apply_volume("reply")
+
     def duck(self, factor: float = 0.5) -> None:
         """
         Reduce volume temporarily by a ducking factor.
@@ -180,11 +197,13 @@ class LibMpvPlayer(AudioPlayer):
 
     def _apply_volume(self, reason: str) -> None:
         """
-        Apply effective volume (user volume × duck factor) to mpv.
+        Apply user volume, ducking and the current track's reply adjustment to mpv.
         :param reason: What changed the volume, for the log.
         """
-        effective = max(0.0, min(100.0, self._user_volume * self._duck_factor))
-        self._log.debug("Volume (%s): set %.0f x duck %.2f = %.0f", reason, self._user_volume, self._duck_factor, effective)
+        factor = self._reply_factor if self._is_reply else 1.0
+        effective = max(0.0, min(100.0, self._user_volume * self._duck_factor * factor))
+        adjustment = f" x reply {factor:.3f}" if factor != 1.0 else ""
+        self._log.debug("Volume (%s): set %.0f x duck %.2f%s = %.0f", reason, self._user_volume, self._duck_factor, adjustment, effective)
         self._mpv.volume = effective
 
     def _cancel_eof_timer(self) -> None:
