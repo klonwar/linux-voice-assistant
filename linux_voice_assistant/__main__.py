@@ -1096,7 +1096,7 @@ def _float_to_pcm16(samples: np.ndarray, scalar: float) -> bytes:
     :param samples: Float32 samples of a single channel.
     :param scalar: Gain applied before clipping.
     """
-    scaled = samples * scalar
+    scaled: np.ndarray = samples * scalar
     np.clip(scaled, -1.0, 1.0, out=scaled)
     scaled *= 32767.0
     return scaled.astype("<i2").tobytes()
