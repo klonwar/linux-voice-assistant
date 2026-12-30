@@ -18,7 +18,7 @@ import threading
 import time
 from enum import Enum
 from functools import wraps
-from typing import Any, Callable, Concatenate, Dict, Optional, ParamSpec, Union
+from typing import Any, Callable, Concatenate, Dict, Optional, ParamSpec, TypeVar, Union
 
 # pylint: disable=no-name-in-module
 from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]
@@ -92,16 +92,17 @@ class PipelineStop(str, Enum):
         return stop
 
 
+_R = TypeVar("_R")
 _P = ParamSpec("_P")
 
 
-def _serialized(method: Callable[Concatenate["StandardPipeline", _P], None]) -> Callable[Concatenate["StandardPipeline", _P], None]:
+def _serialized(method: Callable[Concatenate["StandardPipeline", _P], _R]) -> Callable[Concatenate["StandardPipeline", _P], _R]:
     """Serialize microphone, HA and peripheral transitions with player and timer callbacks."""
 
     @wraps(method)
-    def run(self: "StandardPipeline", /, *args: _P.args, **kwargs: _P.kwargs) -> None:
+    def run(self: "StandardPipeline", /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         with self._lock:  # pylint: disable=protected-access
-            method(self, *args, **kwargs)
+            return method(self, *args, **kwargs)
 
     return run
 
@@ -119,6 +120,8 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         self._connection = connection
         self._lock = threading.RLock()
         self._generation = 0
+        self._reply_generation = -1
+        self._reply_token = object()
         self._awaiting_start = False
         self._replacement: Optional[str] = None
         self._buffer: list[tuple[bytes, Optional[bytes]]] = []
@@ -328,6 +331,28 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
     # Wake word / stop
     # ------------------------------------------------------------------
 
+    @property
+    @_serialized
+    def reply_token(self) -> Optional[object]:
+        """Identify the interruptible spoken reply across microphone reads."""
+        if self._reply_generation != self._generation or not self._pipeline_active or not self.state.interrupt_on_wake_word:
+            return None
+        if self.announcing or self.state.muted or self.state.timer_alarm.ringing:
+            return None
+        return self._reply_token
+
+    @_serialized
+    def interrupt_reply(self, token: object, model: Union[MicroWakeWord, OpenWakeWord], detection: DetectionResult, stop: bool) -> bool:
+        """Commit a trial decision only while the scored reply still owns playback."""
+        if self.reply_token is not token or not self.state.stop_word_requests.active or not self.state.tts_player.is_playing_reply(token):
+            return False
+        if stop:
+            self.state.stop_word_requests.handle_detection()
+        else:
+            self.wakeup(model, detection)
+        _LOGGER.info("P376 interrupted reply with %s", "Stop" if stop else "Nabu")
+        return True
+
     @_serialized
     def wakeup(self, wake_word: Union[MicroWakeWord, OpenWakeWord], detection: Optional[DetectionResult] = None) -> None:
         """
@@ -429,8 +454,12 @@ class StandardPipeline:  # pylint: disable=too-many-instance-attributes
         _LOGGER.debug("Playing TTS response: %s", self._tts_url)
 
         self._register_speech_stop(self._stop_spoken_reply)
+        finished = self._guard(self._tts_finished)
+        if self.state.interrupt_on_wake_word:
+            self._reply_generation = self._generation
+            self._reply_token = finished
         self._emit(LVAEvent.TTS_SPEAKING)
-        self.state.tts_player.play(self._tts_url, done_callback=self._guard(self._tts_finished), reply=True)
+        self.state.tts_player.play(self._tts_url, done_callback=finished, reply=True)
 
     # ------------------------------------------------------------------
     # Ducking

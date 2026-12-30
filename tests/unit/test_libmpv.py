@@ -102,3 +102,35 @@ def test_play_cancels_pending_eof_callback(player):
 
     first.assert_not_called()
     assert player.state() == PlayerState.LOADING
+
+
+def test_reply_progress_requires_current_playback(player, monkeypatch):
+    clock = MagicMock(return_value=10.0)
+    monkeypatch.setattr("linux_voice_assistant.player.libmpv.time.monotonic", clock)
+    player.play("reply", stop_first=False, reply=True)
+    player._on_start_file(None)
+    assert not player.reply_progressing()
+    player._on_position("playback-time", 0.0)
+    assert not player.reply_progressing()
+    player._on_position("playback-time", 0.1)
+    assert player.reply_progressing()
+    clock.return_value = 10.4
+    player._on_position("playback-time", 0.1)
+    assert not player.reply_progressing()
+    player._on_position("playback-time", 0.2)
+    assert player.reply_progressing()
+    player.pause()
+    player.resume()
+    assert not player.reply_progressing()
+    player._on_position("playback-time", 0.3)
+    assert player.reply_progressing()
+    player.stop(for_replacement=True)
+    assert not player.reply_progressing()
+    player.play("next", stop_first=False, reply=True)
+    player._on_start_file(None)
+    assert not player.reply_progressing()
+    with patch("linux_voice_assistant.player.libmpv.threading.Timer"):
+        player._on_end_file(MagicMock(data=MagicMock(reason=4)))
+    player._on_position("playback-time", 0.1)
+    player._on_position("playback-time", 0.2)
+    assert not player.reply_progressing()

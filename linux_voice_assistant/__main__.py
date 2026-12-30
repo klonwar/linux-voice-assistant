@@ -29,7 +29,7 @@ from .microphone import (
     watch_microphone,
 )
 from .migrations import migrate_preferences
-from .models import Preferences, ServerState, initial_stop_word_threshold
+from .models import DetectionResult, Preferences, ServerState, initial_stop_word_threshold
 from .mpv_player import MpvMediaPlayer
 from .network import EsphomeEndpoint, follow_interface_address
 from .peripheral_api import LVAEvent, PeripheralAPIServer
@@ -53,6 +53,8 @@ from .util import (
 )
 from .wake_word.detection import ActiveWakeWord, apply_sensitivities, gate_wake_words, process_wake_words, select_active_wake_words, stored_slot_sensitivities, wake_words_need_refresh
 from .wake_word.names import replace_hidden_wake_words
+from .wake_word.reply_detector import NABU, load_trial
+from .wake_word.reply_trace import start_reply_trace
 from .wake_word.wake_word import load_available_wake_words, load_stop_model, load_wake_models, wake_word_ids_for_selections, wake_word_selections_for_ids
 from .webrtc import WebRTCProcessor
 from .zeroconf import start_discovery
@@ -949,6 +951,8 @@ def process_audio(state: ServerState, mic, block_size: int, microphone_activity:
     oww_inputs: List[np.ndarray] = []
     has_oww = False
 
+    trace = start_reply_trace(block_size) if state.interrupt_on_wake_word else None
+    trial = load_trial(block_size) if trace is not None else None
     last_active: Optional[float] = None
     webrtc: Optional[WebRTCProcessor] = None
     stop_word_running = False
@@ -959,7 +963,20 @@ def process_audio(state: ServerState, mic, block_size: int, microphone_activity:
         with ReconnectingRecorder(mic, n_channels, block_size, microphone_activity) as mic_in:
             while True:
                 # Shape: (block_size, n_channels) for stereo, (block_size, 1) for mono.
+                before = getattr(state.satellite, "pipeline", None) if trace is not None else None
+                token = before.reply_token if isinstance(before, StandardPipeline) else None
+                recording = trace is not None and token is not None and trace.playing(state.tts_player, token)
                 raw = mic_in.record(block_size)  # float32, range [-1, 1]
+                if trace is not None:
+                    same_reply = (
+                        recording
+                        and token is not None
+                        and isinstance(before, StandardPipeline)
+                        and before.reply_token is token
+                        and getattr(state.satellite, "pipeline", None) is before
+                        and trace.playing(state.tts_player, token)
+                    )
+                    trace.begin(token if same_reply else None)
                 mic_vol_scalar = max(0.1, min(1.0, state.mic_volume / 100.0))
 
                 # Build per-channel byte arrays.  Channel 0 is the primary
@@ -1061,8 +1078,29 @@ def process_audio(state: ServerState, mic, block_size: int, microphone_activity:
                     micro_inputs.clear()
                     micro_inputs.extend(micro_features.process_streaming(audio_chunk))
 
-                    wake_word_running = gate_wake_words(wake_words, oww_features, pipeline is None or (pipeline.announcing if interruptible else pipeline.active), wake_word_running)
-                    if wake_word_running and pipeline is not None:
+                    native = False
+                    trial_action = None
+                    if trial is not None and trace is not None:
+                        eligible = interruptible and pipeline is before and agc == 0 and ns == 2 and len(wake_words) == 1 and wake_words[0].id == NABU and state.stop_word_requests.active
+                        trial_action = trial.process(trace.token if eligible else None, micro_inputs)
+                    wake_word_running = trial_action is None and gate_wake_words(
+                        wake_words, oww_features, pipeline is None or (pipeline.announcing if interruptible else pipeline.active), wake_word_running
+                    )
+                    peaks: Optional[dict[int, float]] = None
+                    if trial_action is not None and isinstance(pipeline, StandardPipeline) and token is not None:
+                        wake_word_running = False
+                        stop_word_running = False
+                        now = time.monotonic()
+                        ready = last_active is None or (now - last_active >= 0.5 and now - last_active > state.refractory_seconds)
+                        if trial_action == 2 or (trial_action == 1 and ready):
+                            word = wake_words[0]
+                            if pipeline.interrupt_reply(token, word.model, DetectionResult(word.id, word.slot), trial_action == 2):
+                                if trial_action == 1:
+                                    last_active = now
+                                    native = True
+                            else:
+                                trial_action = 0
+                    elif wake_word_running and pipeline is not None:
                         if has_oww:
                             assert oww_features is not None
                             oww_inputs.clear()
@@ -1070,8 +1108,13 @@ def process_audio(state: ServerState, mic, block_size: int, microphone_activity:
 
                         now = time.monotonic()
                         if not interruptible or last_active is None or now - last_active >= 0.5:
-                            detections, last_active = process_wake_words(state, wake_words, micro_inputs, oww_inputs, last_active, now)
+                            if trace is not None and trace.token is not None:
+                                peaks = {}
+                                detections, last_active = process_wake_words(state, wake_words, micro_inputs, oww_inputs, last_active, now, peaks)
+                            else:
+                                detections, last_active = process_wake_words(state, wake_words, micro_inputs, oww_inputs, last_active, now)
                             for wake_word, detection in detections:
+                                native = True
                                 pipeline.wakeup(wake_word, detection)
                                 if interruptible:
                                     wake_word_running = False
@@ -1081,11 +1124,28 @@ def process_audio(state: ServerState, mic, block_size: int, microphone_activity:
                     if interruptible and pipeline is not None:
                         pipeline.handle_audio(audio_chunk, audio_chunk_2)
 
-                    stopped, stop_word_running = process_stop_word(state, micro_inputs, stop_word_running)
+                    stop_scores: list[float] = []
+                    if trial_action is not None:
+                        stopped = trial_action == 2
+                    elif trace is not None and trace.token is not None:
+                        stopped, stop_word_running = process_stop_word(state, micro_inputs, stop_word_running, stop_scores)
+                    else:
+                        stopped, stop_word_running = process_stop_word(state, micro_inputs, stop_word_running)
 
-                    if stopped and state.stop_word_requests.active and not state.muted:
+                    if trial_action is None and stopped and state.stop_word_requests.active and not state.muted:
                         _LOGGER.debug("Stop word detected")
                         state.stop_word_requests.handle_detection()
+                    if trace is not None and trace.token is not None:
+                        trace.capture(
+                            audio_chunk_2,
+                            audio_chunk,
+                            agc > 0 or ns > 0,
+                            peaks.get(0) if peaks else None,
+                            max(stop_scores, default=None),
+                            native=native,
+                            stopped=stopped,
+                            stop_active=stop_word_running,
+                        )
                 except Exception:  # pylint: disable=broad-except
                     _LOGGER.exception("Unexpected error handling audio")
     except Exception:  # pylint: disable=broad-except

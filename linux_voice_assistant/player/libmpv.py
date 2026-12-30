@@ -88,6 +88,8 @@ class LibMpvPlayer(AudioPlayer):
         self._duration: Optional[float] = None
         self._position: Optional[float] = None
         self._position_reported_at = 0.0
+        self._tracking_reply = False
+        self._reply_progress: Optional[float] = None
         self._mpv.event_callback("end-file")(self._on_end_file)
         self._mpv.event_callback("start-file")(self._on_start_file)
         self._mpv.observe_property("duration", self._on_duration)
@@ -119,6 +121,8 @@ class LibMpvPlayer(AudioPlayer):
                     self._apply_volume("track")
             self._done_callback = done_callback
             self._last_error = None
+            self._tracking_reply = False
+            self._reply_progress = None
             self._set_state(PlayerState.LOADING)
         self._mpv.pause = stop_first
         self._mpv.play(url)
@@ -127,6 +131,7 @@ class LibMpvPlayer(AudioPlayer):
         """Pause playback."""
         with self._state_lock:
             self._mpv.pause = True
+            self._reply_progress = None
             self._set_state(PlayerState.PAUSED)
 
     def resume(self) -> None:
@@ -146,6 +151,7 @@ class LibMpvPlayer(AudioPlayer):
         self._log.debug("stop() called")
         with self._state_lock:
             self._cancel_eof_timer()
+            self._tracking_reply = False
             if for_replacement:
                 # Clear callback to prevent invocation during track transition
                 self._done_callback = None
@@ -158,6 +164,11 @@ class LibMpvPlayer(AudioPlayer):
         """Return the current player state."""
         with self._state_lock:
             return self._state
+
+    def reply_progressing(self) -> bool:
+        """Require recent playback progress on the current reply for local diagnostics."""
+        with self._state_lock:
+            return self._state == PlayerState.PLAYING and self._tracking_reply and self._reply_progress is not None and time.monotonic() - self._reply_progress <= 0.3
 
     # -------- Volume / Ducking --------
 
@@ -214,6 +225,7 @@ class LibMpvPlayer(AudioPlayer):
 
     def _on_end_file(self, event) -> None:
         with self._state_lock:
+            self._tracking_reply = False
             # mpv events: event.data is a MpvEventEndFile object with a 'reason' attribute
             # The reason is an integer constant (see mpv.END_FILE_REASON_*)
             end_file_data = event.data
@@ -279,6 +291,8 @@ class LibMpvPlayer(AudioPlayer):
             self._log.debug("_on_start_file: state=%s", self._state)
             self._duration = None
             self._position = None
+            self._tracking_reply = self._is_reply
+            self._reply_progress = None
             self._set_state(PlayerState.PLAYING)
 
     def _on_duration(self, _name: str, value: Optional[float]) -> None:
@@ -291,8 +305,10 @@ class LibMpvPlayer(AudioPlayer):
         """Remember the played position of the current file. mpv reports None once the file is unloaded, which is ignored."""
         if value is not None:
             with self._state_lock:
-                self._position = value
                 self._position_reported_at = time.monotonic()
+                if self._tracking_reply and self._state == PlayerState.PLAYING and self._position is not None and value > self._position and value > 0:
+                    self._reply_progress = self._position_reported_at
+                self._position = value
 
     def _on_mpv_log(self, level: str, prefix: str, text: str) -> None:
         """

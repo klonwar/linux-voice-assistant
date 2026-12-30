@@ -184,6 +184,7 @@ def process_wake_words(
     oww_inputs: List[np.ndarray],
     last_active: Optional[float],
     now: float,
+    peaks: Optional[Dict[int, float]] = None,
 ) -> Tuple[List[Tuple[Union[MicroWakeWord, OpenWakeWord], DetectionResult]], Optional[float]]:
     """
     Score every active wake word for one audio chunk and report the detections that may start a pipeline.
@@ -194,13 +195,16 @@ def process_wake_words(
     :param oww_inputs: openWakeWord features of the chunk, for openWakeWord models.
     :param last_active: Monotonic time of the last accepted detection, or None if there was none yet.
     :param now: Current monotonic time.
+    :param peaks: Optional output for microWakeWord peaks by slot on this chunk.
     :return: ``(detections, last_active)``: the accepted detections in slot order, and the new value for ``last_active``.
     """
     detections: List[Tuple[Union[MicroWakeWord, OpenWakeWord], DetectionResult]] = []
 
+    if peaks is not None:
+        peaks.clear()
     for word in wake_words:
         threshold = _threshold_for_slot(state, word.slot)
-        activated = _score(word.model, threshold, micro_inputs, oww_inputs)
+        activated = _score(word.model, threshold, micro_inputs, oww_inputs, peaks, word.slot)
 
         if activated is None:
             continue
@@ -239,6 +243,8 @@ def _score(
     threshold: float,
     micro_inputs: List[np.ndarray],
     oww_inputs: List[np.ndarray],
+    peaks: Optional[Dict[int, float]] = None,
+    slot: int = 0,
 ) -> Optional[float]:
     """
     Feed one chunk to a model and return its highest probability above the threshold.
@@ -253,6 +259,8 @@ def _score(
         model.probability_cutoff = threshold
         for micro_input in micro_inputs:
             prob = model.process_streaming_prob(micro_input)
+            if peaks is not None and prob is not None:
+                peaks[slot] = max(peaks.get(slot, 0.0), prob)
             if prob is not None and prob > threshold:
                 _LOGGER.debug("Wake word '%s' activated (probability %.3f exceeded threshold %.3f)", model.wake_word, prob, threshold)
                 activated = prob if activated is None else max(activated, prob)

@@ -121,6 +121,10 @@ class MpvMediaPlayer:
             finally:
                 self._done_callback = None
 
+    def is_playing_reply(self, token: object) -> bool:
+        """Check ownership and playback state without trusting a stale pipeline flag."""
+        return self._done_callback is token and self._player.reply_progressing() is True and self._done_callback is token
+
     @property
     def is_playing(self) -> bool:
         """Check if the player is currently playing or paused."""

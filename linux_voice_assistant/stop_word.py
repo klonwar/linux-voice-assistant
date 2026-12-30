@@ -12,7 +12,7 @@ The stop word is active as long as at least one request is registered.
 
 import logging
 import threading
-from typing import TYPE_CHECKING, Callable, Dict, List, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -69,12 +69,13 @@ class StopWordRequests:
                 _LOGGER.exception("Stop word handler of '%s' failed", owner)
 
 
-def process_stop_word(state: "ServerState", micro_inputs: List[np.ndarray], running: bool) -> Tuple[bool, bool]:
+def process_stop_word(state: "ServerState", micro_inputs: List[np.ndarray], running: bool, scores: Optional[List[float]] = None) -> Tuple[bool, bool]:
     """
     Run the stop word for one audio chunk.
     :param state: Server state holding the stop word model, its threshold and the stop word requests.
     :param micro_inputs: Micro frontend features of the current audio chunk.
     :param running: Whether the model was already reset and fed since it became reachable.
+    :param scores: Optional local diagnostic collector for this block.
     :return: ``(stopped, running)``: whether the stop word was detected, and the new value for ``running``.
 
     The model keeps its feature and probability windows between invokes, so it is
@@ -94,6 +95,8 @@ def process_stop_word(state: "ServerState", micro_inputs: List[np.ndarray], runn
         state.stop_word.probability_cutoff = state.stop_word_threshold
         for micro_input in micro_inputs:
             prob = state.stop_word.process_streaming_prob(micro_input)
+            if scores is not None and prob is not None:
+                scores.append(prob)
             if prob is not None and prob > state.stop_word_threshold:
                 _LOGGER.debug("Stop word '%s' activated (probability %.3f exceeded threshold %.3f)", state.stop_word.wake_word, prob, state.stop_word_threshold)
                 stopped = True
