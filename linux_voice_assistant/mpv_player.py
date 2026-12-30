@@ -23,6 +23,7 @@ class MpvMediaPlayer:
         self._log = logging.getLogger(f"{self.__class__.__name__}[{name}]")
         self._player = LibMpvPlayer(device=device, name=name)
         self._done_callback: Optional[Callable[[], None]] = None
+        self._done_on_supersede = False
         self._playlist: List[str] = []
         self._duck_lock = threading.Lock()
         self._paused_by_duck = False
@@ -38,6 +39,7 @@ class MpvMediaPlayer:
         url: Union[str, List[str]],
         done_callback: Optional[Callable[[], None]] = None,
         stop_first: bool = False,
+        done_on_supersede: bool = False,
         *,
         reply: bool = False,
     ) -> None:
@@ -46,6 +48,9 @@ class MpvMediaPlayer:
         :param url: Media URL or list of URLs for sequential playback.
         :param done_callback: Optional callback invoked when playback finishes.
         :param stop_first: Kept for API compatibility.
+        :param done_on_supersede: Also invoke ``done_callback`` when a later ``play()`` replaces this playback.
+            By default a replaced playback drops its callback. That includes a playback that already ended
+            and only waits for its audio to drain.
         :param reply: Mark a single spoken conversation response.
         """
         # Handle single URL vs list
@@ -59,10 +64,13 @@ class MpvMediaPlayer:
             return
 
         # Track is changing - stop if needed
+        superseded: Optional[Callable[[], None]] = None
         if self._done_callback is not None:
             if self._player.state() != PlayerState.IDLE:
                 self._log.debug("Stopping active playback before starting new media")
                 self._player.stop(for_replacement=True)
+            if self._done_on_supersede:
+                superseded = self._done_callback
             self._done_callback = None
 
         self._log.info("Playing %d URL(s): %s", len(urls), urls[0])
@@ -71,10 +79,18 @@ class MpvMediaPlayer:
         # Store playlist and callback
         self._playlist = urls
         self._done_callback = done_callback
+        self._done_on_supersede = done_on_supersede
 
         # Start playing first URL
         next_url = self._playlist.pop(0)
         self._player.play(next_url, done_callback=self._on_track_finished, stop_first=stop_first, reply=reply)
+
+        if superseded is not None:
+            self._log.debug("Invoking done_callback of the replaced playback")
+            try:
+                superseded()
+            except Exception as e:
+                self._log.exception("Error in done_callback: %s", e)
 
     def _on_track_finished(self) -> None:
         """Called when a track finishes - plays next or invokes done callback."""
@@ -106,6 +122,13 @@ class MpvMediaPlayer:
         self._log.debug("resume() called")
         self._release_pause_by_duck()
         self._player.resume()
+
+    def set_audio_device(self, device: str) -> None:
+        """
+        Switch the audio output device. What is playing moves to the new device and keeps playing.
+        :param device: mpv device name, empty for mpv's automatic output.
+        """
+        self._player.set_audio_device(device)
 
     def stop(self) -> None:
         """Stop playback and invoke the done callback if present."""
